@@ -162,32 +162,58 @@ fn get_app_snapshot(state: State<'_, DesktopState>) -> AppSnapshot {
     state.snapshot()
 }
 
+async fn start_mcp_server_inner(
+    app: &AppHandle,
+    state: &DesktopState,
+    persist_state: bool,
+) -> Result<AppSnapshot, String> {
+    let mut guard = state.server_handle.lock().await;
+    if guard.is_none() {
+        let handle = start_http_server(
+            state.config.clone(),
+            state.rules.clone(),
+            state.storage.paths().clone(),
+            state.db.clone(),
+            state.auth.clone(),
+            state.process_manager.clone(),
+            state.approval_queue.clone(),
+        )
+        .await
+        .map_err(|e| format!("Failed to start MCP HTTP server: {e}"))?;
+
+        *guard = Some(handle);
+        *state.mcp_running.write().map_err(|e| e.to_string())? = true;
+    }
+
+    if persist_state {
+        let updated = {
+            let mut cfg = state.config.write().map_err(|e| e.to_string())?;
+            if !cfg.auto_start_server {
+                cfg.auto_start_server = true;
+                Some(cfg.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(updated) = updated {
+            state
+                .storage
+                .save_config(&updated)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
 #[tauri::command]
 async fn start_mcp_server(
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<AppSnapshot, String> {
-    let mut guard = state.server_handle.lock().await;
-    if guard.is_some() {
-        return Ok(state.snapshot());
-    }
-    let handle = start_http_server(
-        state.config.clone(),
-        state.rules.clone(),
-        state.storage.paths().clone(),
-        state.db.clone(),
-        state.auth.clone(),
-        state.process_manager.clone(),
-        state.approval_queue.clone(),
-    )
-    .await
-    .map_err(|e| format!("Failed to start MCP HTTP server: {e}"))?;
-
-    *guard = Some(handle);
-    *state.mcp_running.write().map_err(|e| e.to_string())? = true;
-    let snap = state.snapshot();
-    let _ = app.emit("workport://state-changed", &snap);
-    Ok(snap)
+    start_mcp_server_inner(&app, &state, true).await
 }
 
 #[tauri::command]
@@ -200,6 +226,23 @@ async fn stop_mcp_server(
         handle.shutdown();
     }
     *state.mcp_running.write().map_err(|e| e.to_string())? = false;
+
+    let updated = {
+        let mut cfg = state.config.write().map_err(|e| e.to_string())?;
+        if cfg.auto_start_server {
+            cfg.auto_start_server = false;
+            Some(cfg.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(updated) = updated {
+        state
+            .storage
+            .save_config(&updated)
+            .map_err(|e| e.to_string())?;
+    }
+
     let snap = state.snapshot();
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
@@ -634,6 +677,25 @@ pub fn run() {
                             let _ = h2.emit("workport://state-changed", &state_ref.snapshot());
                         }
                     }));
+
+                let should_auto_start = st
+                    .config
+                    .read()
+                    .map(|c| c.auto_start_server && !c.kill_switch_active)
+                    .unwrap_or(false);
+                if should_auto_start {
+                    let auto_start_app = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(state_ref) = auto_start_app.try_state::<DesktopState>() {
+                            info!("Auto-starting MCP HTTP server from remembered state...");
+                            if let Err(err) =
+                                start_mcp_server_inner(&auto_start_app, &state_ref, false).await
+                            {
+                                warn!("Failed to auto-start MCP HTTP server on launch: {err}");
+                            }
+                        }
+                    });
+                }
             }
             Ok(())
         })

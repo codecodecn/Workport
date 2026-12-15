@@ -22,6 +22,7 @@ export interface AppConfig {
   security_mode: SecurityMode
   kill_switch_active: boolean
   oauth_pairing_enabled: boolean
+  auto_start_server: boolean
   approval_timeout_secs: number
   max_background_processes: number
 }

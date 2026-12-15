@@ -44,6 +44,8 @@ pub struct AppConfig {
     pub kill_switch_active: bool,
     #[serde(default = "default_true")]
     pub oauth_pairing_enabled: bool,
+    #[serde(default)]
+    pub auto_start_server: bool,
     pub approval_timeout_secs: u64,
     pub max_background_processes: usize,
 }
@@ -60,6 +62,7 @@ impl Default for AppConfig {
             security_mode: SecurityMode::RuleBased,
             kill_switch_active: false,
             oauth_pairing_enabled: true,
+            auto_start_server: false,
             approval_timeout_secs: 60,
             max_background_processes: 10,
         }
@@ -398,12 +401,15 @@ mod tests {
         let mut cfg = storage.load_or_init_config().unwrap();
         assert_eq!(cfg.listen_port, DEFAULT_LISTEN_PORT);
         assert_eq!(cfg.security_mode, SecurityMode::RuleBased);
+        assert!(!cfg.auto_start_server);
 
         cfg.allowed_paths.push("/Users/dev/workspace".into());
+        cfg.auto_start_server = true;
         storage.save_config(&cfg).unwrap();
 
         let reloaded = storage.load_or_init_config().unwrap();
         assert_eq!(reloaded.allowed_paths, vec!["/Users/dev/workspace"]);
+        assert!(reloaded.auto_start_server);
 
         // Simulate external tampering of config.json (e.g. enabling AutoApprove)
         let tampered = fs::read_to_string(&paths.config_file)

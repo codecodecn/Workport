@@ -33,6 +33,7 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
     security_mode: 'rule_based',
     kill_switch_active: false,
     oauth_pairing_enabled: true,
+    auto_start_server: false,
     approval_timeout_secs: 60,
     max_background_processes: 10,
   },
@@ -361,7 +362,6 @@ export function useWorkport() {
   }
 
   onMounted(async () => {
-    await refreshAll()
     if (inTauri) {
       unlistenState = await listen<AppSnapshot>('workport://state-changed', (event) => {
         snapshot.value = event.payload
@@ -392,6 +392,7 @@ export function useWorkport() {
         },
       )
     }
+    await refreshAll()
   })
 
   onUnmounted(() => {
