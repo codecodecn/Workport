@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <!-- macOS-style warm paper squircle backdrop -->
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="#F7F6F3" stroke="#E5E2DA" stroke-width="16"/>
+
+  <!-- Workport Bridge + W + Bidirectional Port Emblem -->
+  <g transform="translate(112, 236) scale(6.6667)">
+    <!-- Teal suspension cables & endpoint nodes (#0D9488) -->
+    <path
+      d="M 14 34 Q 26 32 34 16"
+      stroke="#0D9488"
+      stroke-width="4.2"
+      stroke-linecap="round"
+      fill="none"
+    />
+    <path
+      d="M 42 16 Q 60 44 78 16"
+      stroke="#0D9488"
+      stroke-width="4.2"
+      stroke-linecap="round"
+      fill="none"
+    />
+    <path
+      d="M 86 16 Q 94 32 106 34"
+      stroke="#0D9488"
+      stroke-width="4.2"
+      stroke-linecap="round"
+      fill="none"
+    />
+    <circle cx="14" cy="34" r="4.4" fill="#0D9488"/>
+    <circle cx="106" cy="34" r="4.4" fill="#0D9488"/>
+
+    <!-- Deep charcoal ink structure (#18181B): twin bridge towers, port decks & W -->
+    <!-- Left tower -->
+    <rect
+      x="34"
+      y="14"
+      width="8"
+      height="56"
+      rx="1"
+      stroke="#18181B"
+      stroke-width="3.6"
+      stroke-linejoin="round"
+      fill="#F7F6F3"
+    />
+    <!-- Right tower -->
+    <rect
+      x="78"
+      y="14"
+      width="8"
+      height="56"
+      rx="1"
+      stroke="#18181B"
+      stroke-width="3.6"
+      stroke-linejoin="round"
+      fill="#F7F6F3"
+    />
+    <!-- Left outer port deck -->
+    <path
+      d="M 12 43 H 34 M 12 51 H 26 Q 34 51 34 59 M 12 41 V 53"
+      stroke="#18181B"
+      stroke-width="3.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Right outer port deck -->
+    <path
+      d="M 86 43 H 108 M 108 51 H 94 Q 86 51 86 59 M 108 41 V 53"
+      stroke="#18181B"
+      stroke-width="3.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Inner bridge deck bars -->
+    <path
+      d="M 42 43 H 54 M 42 51 H 50 M 66 43 H 78 M 70 51 H 78"
+      stroke="#18181B"
+      stroke-width="3.6"
+      stroke-linecap="round"
+    />
+    <!-- Central W chevron connecting the two towers -->
+    <path
+      d="M 42 70 L 60 44 L 78 70"
+      stroke="#18181B"
+      stroke-width="3.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      fill="none"
+    />
+  </g>
+</svg>

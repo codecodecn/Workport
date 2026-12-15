@@ -570,16 +570,16 @@ function toastStyleClass(type: string): string {
     <header
       class="bg-white border-b border-zinc-200/90 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0"
     >
-      <!-- Left: Brand + MCP Service Status & Data Dir -->
+      <!-- Left: MCP Service Status & Data Dir -->
       <div class="flex items-center gap-3 sm:gap-4 flex-wrap">
-        <div class="flex items-center gap-2.5 bg-paper-100 border border-zinc-200/90 rounded-xl px-3 py-1.5">
+        <div class="flex items-center gap-2.5 bg-paper-100 border border-paper-300/90 rounded-xl px-3 py-1.5">
           <span
             class="w-2.5 h-2.5 rounded-full shrink-0"
             :class="
               snapshot.config.kill_switch_active
                 ? 'bg-red-600 kill-switch-pulse'
                 : isServiceActive
-                  ? 'bg-emerald-600'
+                  ? 'bg-port-600'
                   : 'bg-zinc-400'
             "
           />
@@ -679,7 +679,7 @@ function toastStyleClass(type: string): string {
           @click="activeTab = 'processes'"
         >
           <svg
-            class="w-3.5 h-3.5 text-emerald-700"
+            class="w-3.5 h-3.5 text-port-600"
             fill="none"
             stroke="currentColor"
             stroke-width="2"
@@ -693,7 +693,7 @@ function toastStyleClass(type: string): string {
           </svg>
           <span class="text-zinc-600 hidden sm:inline font-medium">Processes</span>
           <span
-            class="px-1.5 py-0.5 rounded-md font-mono font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/70"
+            class="px-1.5 py-0.5 rounded-md font-mono font-semibold bg-port-50 text-port-700 border border-port-200/80"
           >
             {{ runningProcessCount }}
           </span>

@@ -1,3 +1,13 @@
+:root {
+  --wp-paper-50: #fcfcfb;
+  --wp-paper-100: #f7f6f3;
+  --wp-paper-200: #efece6;
+  --wp-paper-300: #e5e2da;
+  --wp-ink-900: #18181b;
+  --wp-ink-700: #3f3f46;
+  --wp-port-teal: #0d9488;
+}
+
 /* Clean minimal scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
@@ -46,7 +56,7 @@
 
 .card-surface {
   background: #ffffff;
-  border: 1px solid #e4e4e7;
+  border: 1px solid #e5e2da;
   box-shadow: 0 1px 2px rgba(24, 24, 27, 0.03);
 }
 

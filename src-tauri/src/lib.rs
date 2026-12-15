@@ -2,9 +2,9 @@ use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
 use tauri::{
-    AppHandle, Emitter, Manager, State, WindowEvent,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent, Wry,
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    tray::TrayIconBuilder,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
@@ -204,22 +204,14 @@ async fn start_mcp_server_inner(
     }
 
     let snap = state.snapshot();
+    sync_tray_menu(app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
 }
 
-#[tauri::command]
-async fn start_mcp_server(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-) -> Result<AppSnapshot, String> {
-    start_mcp_server_inner(&app, &state, true).await
-}
-
-#[tauri::command]
-async fn stop_mcp_server(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
+async fn stop_mcp_server_inner(
+    app: &AppHandle,
+    state: &DesktopState,
 ) -> Result<AppSnapshot, String> {
     let mut guard = state.server_handle.lock().await;
     if let Some(mut handle) = guard.take() {
@@ -244,8 +236,25 @@ async fn stop_mcp_server(
     }
 
     let snap = state.snapshot();
+    sync_tray_menu(app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
+}
+
+#[tauri::command]
+async fn start_mcp_server(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<AppSnapshot, String> {
+    start_mcp_server_inner(&app, &state, true).await
+}
+
+#[tauri::command]
+async fn stop_mcp_server(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<AppSnapshot, String> {
+    stop_mcp_server_inner(&app, &state).await
 }
 
 #[tauri::command]
@@ -264,6 +273,7 @@ fn update_security_mode(
         .save_config(&updated)
         .map_err(|e| e.to_string())?;
     let snap = state.snapshot();
+    sync_tray_menu(&app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
 }
@@ -291,6 +301,7 @@ async fn toggle_kill_switch(
     }
 
     let snap = state.snapshot();
+    sync_tray_menu(&app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
 }
@@ -348,6 +359,7 @@ fn update_network_settings(
         .save_config(&updated)
         .map_err(|e| e.to_string())?;
     let snap = state.snapshot();
+    sync_tray_menu(&app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
 }
@@ -555,27 +567,241 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+struct TrayMenuHandles {
+    status_item: MenuItem<Wry>,
+    toggle_server_item: MenuItem<Wry>,
+    copy_endpoint_item: MenuItem<Wry>,
+    mode_rule_item: CheckMenuItem<Wry>,
+    mode_auto_item: CheckMenuItem<Wry>,
+}
+
+fn format_tray_status(snap: &AppSnapshot) -> String {
+    if snap.config.kill_switch_active {
+        "⊘  Lockdown Active — Remote Blocked".to_string()
+    } else if snap.mcp_running {
+        format!(
+            "●  Running  ·  {}:{}",
+            snap.config.listen_host, snap.config.listen_port
+        )
+    } else {
+        format!(
+            "○  Stopped  ·  {}:{}",
+            snap.config.listen_host, snap.config.listen_port
+        )
+    }
+}
+
+fn mcp_endpoint_for_copy(cfg: &AppConfig) -> String {
+    if let Some(base) = cfg
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("{}/mcp", base.trim_end_matches('/'))
+    } else {
+        let host = if cfg.listen_host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            cfg.listen_host.as_str()
+        };
+        format!("http://{}:{}/mcp", host, cfg.listen_port)
+    }
+}
+
+fn copy_text_to_clipboard(text: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+    }
+}
+
+fn sync_tray_menu(app: &AppHandle, snap: &AppSnapshot) {
+    if let Some(handles) = app.try_state::<TrayMenuHandles>() {
+        let locked = snap.config.kill_switch_active;
+        let running = snap.mcp_running && !locked;
+
+        let _ = handles.status_item.set_text(format_tray_status(snap));
+
+        let server_label = if locked {
+            "Server Locked"
+        } else if running {
+            "Stop MCP Server"
+        } else {
+            "Start MCP Server"
+        };
+        let _ = handles.toggle_server_item.set_text(server_label);
+        let _ = handles.toggle_server_item.set_enabled(!locked);
+
+        let has_public = snap
+            .config
+            .public_base_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let _ = handles.copy_endpoint_item.set_text(if has_public {
+            "Copy Public MCP Endpoint"
+        } else {
+            "Copy Local MCP Endpoint"
+        });
+
+        let is_rule = matches!(snap.config.security_mode, SecurityMode::RuleBased);
+        let _ = handles.mode_rule_item.set_checked(is_rule);
+        let _ = handles.mode_auto_item.set_checked(!is_rule);
+    }
+
+    if let Some(tray) = app.tray_by_id("workport-tray") {
+        let tooltip = if snap.config.kill_switch_active {
+            "Workport — Lockdown Active".to_string()
+        } else if snap.mcp_running {
+            format!(
+                "Workport — Running ({}:{})",
+                snap.config.listen_host, snap.config.listen_port
+            )
+        } else {
+            "Workport — Stopped".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let initial_snap = app
+        .try_state::<DesktopState>()
+        .map(|s| s.snapshot());
+
+    let (status_text, locked, running, has_public, is_rule) = match &initial_snap {
+        Some(snap) => {
+            let locked = snap.config.kill_switch_active;
+            let running = snap.mcp_running && !locked;
+            let has_public = snap
+                .config
+                .public_base_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let is_rule = matches!(snap.config.security_mode, SecurityMode::RuleBased);
+            (format_tray_status(snap), locked, running, has_public, is_rule)
+        }
+        None => ("○  Stopped".to_string(), false, false, false, true),
+    };
+
+    let status_item = MenuItem::with_id(app, "status", status_text, false, None::<&str>)?;
+    let toggle_server_item = MenuItem::with_id(
+        app,
+        "toggle_server",
+        if locked {
+            "Server Locked"
+        } else if running {
+            "Stop MCP Server"
+        } else {
+            "Start MCP Server"
+        },
+        !locked,
+        None::<&str>,
+    )?;
+    let copy_endpoint_item = MenuItem::with_id(
+        app,
+        "copy_endpoint",
+        if has_public {
+            "Copy Public MCP Endpoint"
+        } else {
+            "Copy Local MCP Endpoint"
+        },
+        true,
+        None::<&str>,
+    )?;
+
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let mode_header = MenuItem::with_id(app, "mode_header", "Security Mode", false, None::<&str>)?;
+    let mode_rule_item = CheckMenuItem::with_id(
+        app,
+        "mode_rule",
+        "Rule-Based",
+        true,
+        is_rule,
+        None::<&str>,
+    )?;
+    let mode_auto_item = CheckMenuItem::with_id(
+        app,
+        "mode_auto",
+        "Auto-Approve",
+        true,
+        !is_rule,
+        None::<&str>,
+    )?;
+
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let open_item = MenuItem::with_id(app, "open", "Open Workport", true, None::<&str>)?;
-    let mode_rule =
-        MenuItem::with_id(app, "mode_rule", "Mode: Rule", true, None::<&str>)?;
-    let mode_auto = MenuItem::with_id(app, "mode_auto", "Mode: Auto", true, None::<&str>)?;
-    let kill_item =
-        MenuItem::with_id(app, "toggle_kill", "Toggle Kill Switch", true, None::<&str>)?;
-    let sep = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit Workport", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Workport", true, Some("CmdOrCtrl+Q"))?;
 
     let menu = Menu::with_items(
         app,
-        &[&open_item, &sep, &mode_rule, &mode_auto, &kill_item, &sep, &quit_item],
+        &[
+            &status_item,
+            &toggle_server_item,
+            &copy_endpoint_item,
+            &sep1,
+            &mode_header,
+            &mode_rule_item,
+            &mode_auto_item,
+            &sep2,
+            &open_item,
+            &quit_item,
+        ],
     )?;
+
+    app.manage(TrayMenuHandles {
+        status_item,
+        toggle_server_item,
+        copy_endpoint_item,
+        mode_rule_item,
+        mode_auto_item,
+    });
 
     let mut builder = TrayIconBuilder::with_id("workport-tray")
         .menu(&menu)
-        .tooltip("Workport - Local MCP Server")
-        .show_menu_on_left_click(false)
+        .tooltip("Workport — Local MCP Server")
+        .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main_window(app),
+            "toggle_server" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = app_clone.try_state::<DesktopState>() {
+                        let is_running = state.mcp_running.read().map(|r| *r).unwrap_or(false);
+                        let res = if is_running {
+                            stop_mcp_server_inner(&app_clone, &state).await
+                        } else {
+                            start_mcp_server_inner(&app_clone, &state, true).await
+                        };
+                        if let Err(err) = res {
+                            warn!("Failed to toggle MCP server from tray: {err}");
+                        }
+                    }
+                });
+            }
+            "copy_endpoint" => {
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    if let Ok(cfg) = state.config.read() {
+                        let endpoint = mcp_endpoint_for_copy(&cfg);
+                        copy_text_to_clipboard(&endpoint);
+                    }
+                }
+            }
             "mode_rule" => {
                 if let Some(state) = app.try_state::<DesktopState>() {
                     let _ = update_security_mode(app.clone(), state, SecurityMode::RuleBased);
@@ -585,19 +811,6 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 if let Some(state) = app.try_state::<DesktopState>() {
                     let _ = update_security_mode(app.clone(), state, SecurityMode::AutoApprove);
                 }
-            }
-            "toggle_kill" => {
-                let app_clone = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(state) = app_clone.try_state::<DesktopState>() {
-                        let next = !state
-                            .config
-                            .read()
-                            .map(|c| c.kill_switch_active)
-                            .unwrap_or(false);
-                        let _ = toggle_kill_switch(app_clone.clone(), state, next).await;
-                    }
-                });
             }
             "quit" => {
                 info!("Exiting Workport via tray menu; cleaning up background processes...");
@@ -612,23 +825,19 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_main_window(tray.app_handle());
-            }
         });
 
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    let tray_icon = tauri::include_image!("icons/tray-icon.png");
+    builder = builder.icon(tray_icon);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.icon_as_template(true);
     }
 
     builder.build(app)?;
+    if let Some(snap) = initial_snap {
+        sync_tray_menu(app, &snap);
+    }
     Ok(())
 }
 

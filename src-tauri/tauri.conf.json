@@ -41,6 +41,7 @@
     "macOS": {
       "minimumSystemVersion": "11.0",
       "dmg": {
+        "background": "icons/dmg-background.png",
         "windowSize": {
           "width": 660,
           "height": 400

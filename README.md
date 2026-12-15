@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="public/workport-logo.svg" alt="Workport" height="56" />
+</p>
+
 # Workport
 
 **Workport** decouples AI Agents from development environments—letting any remote or local agent inspect code, edit files, run commands, and manage background services in any workspace you own, under your direct approval.

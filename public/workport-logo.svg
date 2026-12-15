@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 120" width="360" height="120" fill="none">
+  <!-- Emblem -->
+  <g transform="translate(8, 18)">
+    <path
+      d="M 14 34 Q 26 32 34 16"
+      stroke="#0D9488"
+      stroke-width="4"
+      stroke-linecap="round"
+      fill="none"
+    />
+    <path
+      d="M 42 16 Q 60 44 78 16"
+      stroke="#0D9488"
+      stroke-width="4"
+      stroke-linecap="round"
+      fill="none"
+    />
+    <path
+      d="M 86 16 Q 94 32 106 34"
+      stroke="#0D9488"
+      stroke-width="4"
+      stroke-linecap="round"
+      fill="none"
+    />
+    <circle cx="14" cy="34" r="4.2" fill="#0D9488"/>
+    <circle cx="106" cy="34" r="4.2" fill="#0D9488"/>
+    <rect x="34" y="14" width="8" height="56" rx="1" stroke="#18181B" stroke-width="3.5" stroke-linejoin="round" fill="none"/>
+    <rect x="78" y="14" width="8" height="56" rx="1" stroke="#18181B" stroke-width="3.5" stroke-linejoin="round" fill="none"/>
+    <path d="M 12 43 H 34 M 12 51 H 26 Q 34 51 34 59 M 12 41 V 53" stroke="#18181B" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 86 43 H 108 M 108 51 H 94 Q 86 51 86 59 M 108 41 V 53" stroke="#18181B" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 42 43 H 54 M 42 51 H 50 M 66 43 H 78 M 70 51 H 78" stroke="#18181B" stroke-width="3.5" stroke-linecap="round"/>
+    <path d="M 42 70 L 60 44 L 78 70" stroke="#18181B" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+
+  <!-- Wordmark -->
+  <text
+    x="140"
+    y="74"
+    fill="#18181B"
+    font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+    font-size="42"
+    font-weight="600"
+    letter-spacing="-0.025em"
+  >Workport</text>
+</svg>
