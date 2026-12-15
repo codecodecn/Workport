@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useWorkport } from './composables/useWorkport'
 import { useToast } from './composables/useToast'
@@ -389,6 +390,10 @@ async function handleToggleKillSwitch() {
 function handleOpenPendingApprovals() {
   if (totalPendingCount.value === 0) {
     showToast('No pending approval requests', 'info')
+    return
+  }
+  if (inTauri) {
+    void invoke('open_approval_window')
   }
 }
 
@@ -1832,17 +1837,17 @@ function toastStyleClass(type: string): string {
       </section>
     </div>
 
-    <!-- Global OAuth Pairing Verification Modal (Highest Priority) -->
+    <!-- Global OAuth Pairing Verification Modal (Browser Preview Fallback; Tauri uses standalone approval window) -->
     <OAuthApprovalModal
-      v-if="activeOAuthApproval"
+      v-if="!inTauri && activeOAuthApproval"
       :approval="activeOAuthApproval"
       :queue-total="totalPendingCount"
       @reject="handleRejectOAuth"
     />
 
-    <!-- Global Live Tool Approval Modal -->
+    <!-- Global Live Tool Approval Modal (Browser Preview Fallback) -->
     <ToolApprovalModal
-      v-else-if="activeToolApproval"
+      v-else-if="!inTauri && activeToolApproval"
       :approval="activeToolApproval"
       :queue-total="totalPendingCount"
       @resolve="handleResolveTool"

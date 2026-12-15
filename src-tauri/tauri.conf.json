@@ -20,6 +20,19 @@
         "minHeight": 580,
         "resizable": true,
         "center": true
+      },
+      {
+        "label": "approval",
+        "title": "Workport Approval",
+        "url": "index.html?window=approval",
+        "width": 500,
+        "height": 340,
+        "minWidth": 440,
+        "minHeight": 260,
+        "resizable": true,
+        "center": true,
+        "visible": false,
+        "alwaysOnTop": true
       }
     ],
     "security": {

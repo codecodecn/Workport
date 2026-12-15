@@ -1,30 +1,40 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { ApprovalDecision, PendingToolApproval } from '../types/workport'
-import { useToast } from '../composables/useToast'
 
 const props = withDefaults(
   defineProps<{
     approval: PendingToolApproval
     queueTotal?: number
+    standalone?: boolean
   }>(),
   {
     queueTotal: 1,
+    standalone: false,
   },
 )
 
 const emit = defineEmits<{
   resolve: [payload: { approvalId: string; decision: ApprovalDecision }]
+  expired: [approvalId: string]
 }>()
 
-const { showToast } = useToast()
-
 const remainingSecs = ref(60)
+const showDetails = ref(false)
+const copied = ref(false)
 let timer: number | null = null
+let expiredEmitted = false
 
-const isRestricted = computed(
-  () => !props.approval.allow_session_grant || !props.approval.allow_permanent_grant,
-)
+const parsedArgs = computed<Record<string, unknown> | null>(() => {
+  try {
+    const val = JSON.parse(props.approval.sanitized_args)
+    return val && typeof val === 'object' && !Array.isArray(val)
+      ? (val as Record<string, unknown>)
+      : null
+  } catch {
+    return null
+  }
+})
 
 const formattedArgs = computed(() => {
   try {
@@ -34,15 +44,38 @@ const formattedArgs = computed(() => {
   }
 })
 
+// Extract primary human-readable target (e.g. command + cwd, or file path, or summary)
+const commandText = computed(() => {
+  const cmd = parsedArgs.value?.command
+  return typeof cmd === 'string' && cmd.trim() ? cmd.trim() : null
+})
+
+const contextPath = computed(() => {
+  const args = parsedArgs.value
+  if (!args) return null
+  for (const key of ['cwd', 'path', 'source_path', 'url']) {
+    const v = args[key]
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return null
+})
+
 function updateCountdown() {
   const expiresMs = new Date(props.approval.expires_at).getTime()
   const diff = Math.max(0, Math.ceil((expiresMs - Date.now()) / 1000))
   remainingSecs.value = diff
+  if (diff === 0 && !expiredEmitted) {
+    expiredEmitted = true
+    emit('expired', props.approval.approval_id)
+  }
 }
 
 watch(
   () => props.approval.approval_id,
   () => {
+    showDetails.value = false
+    copied.value = false
+    expiredEmitted = false
     updateCountdown()
   },
 )
@@ -65,10 +98,13 @@ function choose(decision: ApprovalDecision) {
 
 async function copyParams() {
   try {
-    await navigator.clipboard.writeText(formattedArgs.value)
-    showToast('Arguments copied to clipboard', 'success')
+    await navigator.clipboard.writeText(commandText.value ?? formattedArgs.value)
+    copied.value = true
+    window.setTimeout(() => {
+      copied.value = false
+    }, 1500)
   } catch {
-    showToast('Copy failed — please select and copy manually', 'error')
+    copied.value = false
   }
 }
 </script>
@@ -78,143 +114,136 @@ async function copyParams() {
     role="dialog"
     aria-modal="true"
     aria-labelledby="tool-approval-title"
-    class="fixed inset-0 z-50 bg-paper-50/75 backdrop-blur-md flex items-center justify-center p-4"
+    :class="
+      standalone
+        ? 'h-screen w-screen bg-white flex flex-col overflow-hidden select-none'
+        : 'fixed inset-0 z-50 bg-paper-50/75 backdrop-blur-md flex items-center justify-center p-4'
+    "
   >
     <div
-      class="w-full max-w-xl bg-white border border-zinc-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+      :class="
+        standalone
+          ? 'flex-1 flex flex-col overflow-hidden'
+          : 'w-full max-w-lg bg-white border border-paper-300 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]'
+      "
     >
-      <!-- Modal Top Header -->
+      <!-- Header -->
       <div
-        class="px-5 py-3.5 border-b border-zinc-100 flex items-center justify-between bg-paper-50 gap-2"
+        class="px-5 py-3 border-b border-paper-200 flex items-center justify-between bg-paper-50 gap-3 shrink-0"
       >
-        <div class="flex items-center gap-2.5 min-w-0">
-          <span
-            class="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider bg-amber-100 text-amber-900 border border-amber-200 shrink-0"
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+          <h3
+            id="tool-approval-title"
+            class="text-sm font-mono font-semibold text-ink-900 truncate"
           >
-            Tool Approval
-          </span>
-          <h3 id="tool-approval-title" class="text-sm font-bold text-zinc-900 truncate">
             {{ approval.tool_name }}
           </h3>
-        </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <span class="text-xs font-mono text-zinc-500">Queue 1 / {{ queueTotal }}</span>
           <span
-            class="px-2.5 py-1 rounded-lg font-mono text-xs font-bold border"
-            :class="
-              remainingSecs <= 15
-                ? 'bg-red-600 text-white border-red-700 urgent-blink'
-                : 'bg-amber-50 text-amber-800 border-amber-200'
-            "
+            v-if="queueTotal > 1"
+            class="px-1.5 py-0.5 rounded-md bg-paper-200 text-[11px] font-mono text-ink-700 shrink-0"
           >
-            {{ remainingSecs }}s left
+            1/{{ queueTotal }}
           </span>
         </div>
-      </div>
 
-      <!-- Modal Dynamic Body -->
-      <div class="p-5 overflow-y-auto space-y-4">
-        <div class="p-3.5 rounded-xl bg-paper-50 border border-zinc-200 space-y-2 text-xs">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-zinc-500 shrink-0">Caller</span>
-            <span class="font-mono text-zinc-800 font-medium truncate">
-              {{ approval.actor_type }} · {{ approval.actor_id }}
-            </span>
-          </div>
-          <div>
-            <div class="text-zinc-500 mb-0.5">Summary</div>
-            <div class="text-zinc-900 font-semibold">{{ approval.summary }}</div>
-          </div>
-          <div>
-            <div class="text-zinc-500 mb-0.5">Reason</div>
-            <div class="text-amber-800 font-medium">{{ approval.reason }}</div>
-          </div>
-        </div>
-
-        <div
-          v-if="isRestricted"
-          class="p-3 rounded-xl bg-red-50 border border-red-200 text-red-900 text-xs flex items-start gap-2"
+        <span
+          class="px-2 py-0.5 rounded-md font-mono text-xs font-semibold shrink-0"
+          :class="
+            remainingSecs <= 15
+              ? 'bg-red-600 text-white urgent-blink'
+              : 'bg-paper-200/80 text-ink-700'
+          "
         >
-          <svg
-            class="w-4 h-4 text-red-600 shrink-0 mt-0.5"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            viewBox="0 0 24 24"
-          >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
-            />
-          </svg>
-          <span>
-            One-time approval only: triggered by a protected path, shell metacharacters, PATH risk, or a restricted policy.
-          </span>
+          {{ remainingSecs }}s
+        </span>
+      </div>
+
+      <!-- Body -->
+      <div class="flex-1 px-5 py-4 overflow-y-auto space-y-3">
+        <!-- Context Path (if available) -->
+        <div
+          v-if="contextPath"
+          class="text-[11px] font-mono text-ink-500 truncate select-text"
+          :title="contextPath"
+        >
+          {{ contextPath }}
         </div>
 
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-medium text-zinc-700">Arguments</span>
-            <button
-              type="button"
-              class="text-[11px] text-zinc-600 hover:text-zinc-900 underline cursor-pointer"
-              @click="copyParams"
-            >
-              Copy
-            </button>
-          </div>
+        <!-- Primary Action Preview -->
+        <div class="relative group">
           <pre
-            class="p-3 rounded-xl bg-[#18181B] border border-zinc-800 font-mono text-[11px] text-zinc-200 max-h-40 overflow-auto whitespace-pre-wrap break-all select-text"
-          >{{ formattedArgs }}</pre>
+            class="p-3.5 rounded-xl bg-paper-100 border border-paper-300/90 font-mono text-xs text-ink-900 max-h-36 overflow-auto whitespace-pre-wrap break-all select-text leading-relaxed"
+          >{{ commandText ?? approval.summary }}</pre>
+          <button
+            type="button"
+            class="absolute top-2 right-2 px-2 py-0.5 rounded-md bg-white/90 hover:bg-white border border-paper-300 text-[11px] text-ink-700 opacity-0 group-hover:opacity-100 transition cursor-pointer"
+            @click="copyParams"
+          >
+            {{ copied ? 'Copied' : 'Copy' }}
+          </button>
+        </div>
+
+        <!-- Concise Reason -->
+        <div v-if="approval.reason" class="text-xs text-amber-800/90 leading-snug">
+          {{ approval.reason }}
+        </div>
+
+        <!-- Collapsible Raw Details -->
+        <div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 text-[11px] font-medium text-ink-500 hover:text-ink-900 transition cursor-pointer"
+            @click="showDetails = !showDetails"
+          >
+            <span>{{ showDetails ? '▾' : '▸' }}</span>
+            <span>{{ showDetails ? 'Hide details' : 'Details' }}</span>
+          </button>
+
+          <div v-if="showDetails" class="mt-2 space-y-2">
+            <div class="text-[11px] font-mono text-ink-500 truncate select-text">
+              Caller: {{ approval.actor_type }} · {{ approval.actor_id }}
+            </div>
+            <pre
+              class="p-3 rounded-xl bg-[#18181B] font-mono text-[11px] text-zinc-200 max-h-36 overflow-auto whitespace-pre-wrap break-all select-text"
+            >{{ formattedArgs }}</pre>
+          </div>
         </div>
       </div>
 
-      <!-- Modal Dynamic Footer -->
+      <!-- Footer Actions (only show currently allowed actions) -->
       <div
-        class="px-5 py-3.5 bg-paper-50 border-t border-zinc-100 flex flex-wrap items-center justify-end gap-2"
+        class="px-5 py-3 bg-paper-50 border-t border-paper-200 flex items-center justify-end gap-2 shrink-0"
       >
         <button
           type="button"
-          class="px-3.5 py-2 rounded-xl bg-white hover:bg-red-50 text-red-700 border border-zinc-200 hover:border-red-200 text-xs font-medium transition cursor-pointer"
+          class="px-3.5 py-1.5 rounded-lg bg-white hover:bg-red-50 text-red-700 border border-zinc-200 hover:border-red-200 text-xs font-medium transition cursor-pointer"
           @click="choose('reject')"
         >
           Reject
         </button>
         <button
+          v-if="approval.allow_session_grant"
           type="button"
-          class="px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold transition cursor-pointer"
-          @click="choose('allow_once')"
-        >
-          Allow Once
-        </button>
-        <button
-          type="button"
-          :disabled="!approval.allow_session_grant"
-          :title="!approval.allow_session_grant ? 'Disabled by restricted policy' : undefined"
-          class="px-3.5 py-2 rounded-xl text-xs font-medium border transition"
-          :class="
-            !approval.allow_session_grant
-              ? 'bg-zinc-100 text-zinc-400 border-zinc-200 cursor-not-allowed'
-              : 'bg-white hover:bg-zinc-100 text-zinc-800 border-zinc-300 cursor-pointer'
-          "
+          class="px-3.5 py-1.5 rounded-lg bg-white hover:bg-paper-200/70 text-ink-900 border border-paper-300 text-xs font-medium transition cursor-pointer"
           @click="choose('allow_session')"
         >
           Allow Session
         </button>
         <button
+          v-if="approval.allow_permanent_grant"
           type="button"
-          :disabled="!approval.allow_permanent_grant"
-          :title="!approval.allow_permanent_grant ? 'Disabled by restricted policy' : undefined"
-          class="px-3.5 py-2 rounded-xl text-xs font-medium border transition"
-          :class="
-            !approval.allow_permanent_grant
-              ? 'bg-zinc-100 text-zinc-400 border-zinc-200 cursor-not-allowed'
-              : 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700 cursor-pointer'
-          "
+          class="px-3.5 py-1.5 rounded-lg bg-port-600 hover:bg-port-700 text-white text-xs font-medium transition cursor-pointer"
           @click="choose('allow_permanent')"
         >
           Always Allow
+        </button>
+        <button
+          type="button"
+          class="px-4 py-1.5 rounded-lg bg-ink-900 hover:bg-zinc-800 text-white text-xs font-semibold transition cursor-pointer"
+          @click="choose('allow_once')"
+        >
+          Allow Once
         </button>
       </div>
     </div>

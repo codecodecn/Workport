@@ -298,6 +298,7 @@ async fn toggle_kill_switch(
         // Kill Switch immediately rejects pending approvals and terminates active command process groups
         state.approval_queue.reject_all_pending();
         state.process_manager.kill_all_active_commands().await;
+        hide_approval_window_if_empty(&app, &state);
     }
 
     let snap = state.snapshot();
@@ -455,6 +456,7 @@ fn reject_oauth_request(
     approval_id: String,
 ) -> Result<AppSnapshot, String> {
     state.auth.reject_oauth_by_desktop(&approval_id)?;
+    hide_approval_window_if_empty(&app, &state);
     let snap = state.snapshot();
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
@@ -473,9 +475,20 @@ fn resolve_tool_approval(
     decision: ApprovalDecision,
 ) -> Result<AppSnapshot, String> {
     state.approval_queue.resolve_approval(&approval_id, decision)?;
+    hide_approval_window_if_empty(&app, &state);
     let snap = state.snapshot();
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
+}
+
+#[tauri::command]
+fn open_approval_window(app: AppHandle) {
+    show_approval_window(&app);
+}
+
+#[tauri::command]
+fn close_approval_window(app: AppHandle) {
+    hide_approval_window(&app);
 }
 
 #[tauri::command]
@@ -564,6 +577,31 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+    }
+}
+
+fn show_approval_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("approval") {
+        let _ = window.center();
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    } else {
+        show_main_window(app);
+    }
+}
+
+fn hide_approval_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("approval") {
+        let _ = window.hide();
+    }
+}
+
+fn hide_approval_window_if_empty(app: &AppHandle, state: &DesktopState) {
+    let has_oauth = !state.auth.list_pending_oauth_approvals().is_empty();
+    let has_tool = !state.approval_queue.list_pending().is_empty();
+    if !has_oauth && !has_tool {
+        hide_approval_window(app);
     }
 }
 
@@ -862,7 +900,7 @@ pub fn run() {
             if let Some(st) = app.try_state::<DesktopState>() {
                 let h1 = app_handle.clone();
                 st.auth.set_on_pending_callback(Arc::new(move |pending| {
-                    show_main_window(&h1);
+                    show_approval_window(&h1);
                     let _ = h1.emit("workport://oauth-pending", &pending);
                     if let Some(state_ref) = h1.try_state::<DesktopState>() {
                         let _ = h1.emit("workport://state-changed", &state_ref.snapshot());
@@ -873,6 +911,7 @@ pub fn run() {
                 st.auth.set_on_resolved_callback(Arc::new(move |approval_id| {
                     let _ = h_resolved.emit("workport://oauth-resolved", &approval_id);
                     if let Some(state_ref) = h_resolved.try_state::<DesktopState>() {
+                        hide_approval_window_if_empty(&h_resolved, &state_ref);
                         let _ = h_resolved.emit("workport://state-changed", &state_ref.snapshot());
                     }
                 }));
@@ -880,7 +919,7 @@ pub fn run() {
                 let h2 = app_handle.clone();
                 st.approval_queue
                     .set_on_pending_callback(Arc::new(move |pending| {
-                        show_main_window(&h2);
+                        show_approval_window(&h2);
                         let _ = h2.emit("workport://tool-approval-pending", &pending);
                         if let Some(state_ref) = h2.try_state::<DesktopState>() {
                             let _ = h2.emit("workport://state-changed", &state_ref.snapshot());
@@ -934,6 +973,8 @@ pub fn run() {
             reject_oauth_request,
             list_pending_tool_approvals,
             resolve_tool_approval,
+            open_approval_window,
+            close_approval_window,
             list_bg_processes,
             read_bg_process_logs,
             stop_bg_process,

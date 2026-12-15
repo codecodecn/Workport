@@ -4,5 +4,9 @@ import './styles.css'
 
 import { createApp } from 'vue'
 import App from './App.vue'
+import ApprovalWindow from './ApprovalWindow.vue'
 
-createApp(App).mount('#app')
+const params = new URLSearchParams(window.location.search)
+const RootComponent = params.get('window') === 'approval' ? ApprovalWindow : App
+
+createApp(RootComponent).mount('#app')
