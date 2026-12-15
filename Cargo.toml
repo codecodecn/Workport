@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/workport-core",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Workport Contributors"]
+description = "Secure local MCP Server & Desktop Bridge for remote AI Agents"
+repository = "https://github.com/codecodecn/Workport"
+homepage = "https://github.com/codecodecn/Workport"
+readme = "README.md"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "5"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+tempfile = "3"
+subtle = "2"
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace"] }
+url = "2"
+base64 = "0.22"
+argon2 = "0.5"
+futures-util = "0.3"
+tokio-stream = "0.1"
+ignore = "0.4"
+grep-searcher = "=0.1.14"
+grep-regex = "=0.1.13"
+grep-matcher = "=0.1.7"
+globset = "0.4"
+unicode-normalization = "0.1"
+shell-words = "1"
+similar = "2"
+trash = "5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
+libc = "0.2"
+regex = "1"

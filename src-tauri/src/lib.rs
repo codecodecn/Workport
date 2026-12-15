@@ -1,0 +1,701 @@
+use std::sync::{Arc, RwLock};
+
+use serde::Serialize;
+use tauri::{
+    AppHandle, Emitter, Manager, State, WindowEvent,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{error, info, warn};
+use workport_core::{
+    AppConfig, ApprovalDecision, AuditLogEntry, AuthManager, BackgroundProcessInfo,
+    BearerTokenRecord, CreatedBearerToken, Database, InMemorySecretProvider,
+    KeyringSecretProvider, McpServerHandle, MemoryDocument, MemoryMeta, OAuthClientRecord,
+    PassphraseGuardStatus, PendingOAuthApproval, PendingToolApproval, ProcessLogsResult,
+    ProcessManager, RulesConfig, SecretProvider, SecurityMode, ToolApprovalQueue, WorkportPaths,
+    WorkportStorage, memory, passphrase, start_http_server,
+};
+
+/// Shared desktop application state (in-memory source of truth; no disk hot-reloading).
+pub struct DesktopState {
+    pub storage: WorkportStorage,
+    pub db: Arc<Database>,
+    pub config: Arc<RwLock<AppConfig>>,
+    pub rules: Arc<RwLock<RulesConfig>>,
+    pub auth: Arc<AuthManager>,
+    pub process_manager: Arc<ProcessManager>,
+    pub approval_queue: Arc<ToolApprovalQueue>,
+    pub integrity_warning: RwLock<Option<String>>,
+    pub server_handle: AsyncMutex<Option<McpServerHandle>>,
+    pub mcp_running: RwLock<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppSnapshot {
+    pub config: AppConfig,
+    pub rules_count: usize,
+    pub data_dir: String,
+    pub mcp_running: bool,
+    pub integrity_warning: Option<String>,
+    pub passphrase_guard: PassphraseGuardStatus,
+    pub pending_oauth_count: usize,
+    pub pending_tool_count: usize,
+    pub running_process_count: usize,
+}
+
+impl DesktopState {
+    fn initialize() -> Result<Self, String> {
+        let paths = WorkportPaths::default_home().map_err(|e| e.to_string())?;
+        paths.ensure_dirs().map_err(|e| e.to_string())?;
+
+        let mut warnings: Vec<String> = Vec::new();
+        let provider: Arc<dyn SecretProvider> = {
+            let keyring = KeyringSecretProvider::default();
+            match keyring.get_or_create_hmac_key() {
+                Ok(_) => Arc::new(keyring),
+                Err(err) => {
+                    warn!("OS keyring unavailable; falling back to ephemeral in-memory key: {err}");
+                    warnings.push(format!(
+                        "OS keyring unavailable; using ephemeral in-memory key for config and tokens: {err}"
+                    ));
+                    Arc::new(InMemorySecretProvider::random())
+                }
+            }
+        };
+
+        let storage = WorkportStorage::new(paths.clone(), provider).map_err(|e| e.to_string())?;
+        let hmac_key = storage.hmac_key().map_err(|e| e.to_string())?;
+        let db = Arc::new(Database::open(&paths.db_file).map_err(|e| e.to_string())?);
+
+        let config_val = match storage.load_or_init_config() {
+            Ok(c) => c,
+            Err(err) => {
+                error!("Failed to load config.json: {err}");
+                warnings.push(format!(
+                    "config.json integrity check failed; fell back to safe defaults: {err}"
+                ));
+                AppConfig::default()
+            }
+        };
+
+        let rules_val = match storage.load_or_init_rules() {
+            Ok(r) => r,
+            Err(err) => {
+                error!("Failed to load rules.json: {err}");
+                warnings.push(format!(
+                    "rules.json integrity check failed; fell back to safe default rules: {err}"
+                ));
+                RulesConfig::default()
+            }
+        };
+
+        let warning = if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("；"))
+        };
+
+        let config = Arc::new(RwLock::new(config_val));
+        let rules = Arc::new(RwLock::new(rules_val));
+        let auth = Arc::new(AuthManager::new(db.clone(), hmac_key, config.clone()));
+        let process_manager = Arc::new(ProcessManager::new());
+        let approval_queue = Arc::new(ToolApprovalQueue::new());
+
+        Ok(Self {
+            storage,
+            db,
+            config,
+            rules,
+            auth,
+            process_manager,
+            approval_queue,
+            integrity_warning: RwLock::new(warning),
+            server_handle: AsyncMutex::new(None),
+            mcp_running: RwLock::new(false),
+        })
+    }
+
+    fn snapshot(&self) -> AppSnapshot {
+        let config = self.config.read().expect("config lock poisoned").clone();
+        let rules_count = self.rules.read().expect("rules lock poisoned").rules.len();
+        let mcp_running = *self.mcp_running.read().expect("mcp_running lock poisoned");
+        let integrity_warning = self
+            .integrity_warning
+            .read()
+            .expect("integrity_warning lock poisoned")
+            .clone();
+        let running_process_count = self
+            .process_manager
+            .list_processes()
+            .into_iter()
+            .filter(|p| p.running)
+            .count();
+
+        AppSnapshot {
+            config,
+            rules_count,
+            data_dir: self.storage.paths().root.display().to_string(),
+            mcp_running,
+            integrity_warning,
+            passphrase_guard: self.auth.passphrase_guard_status(),
+            pending_oauth_count: self.auth.list_pending_oauth_approvals().len(),
+            pending_tool_count: self.approval_queue.list_pending().len(),
+            running_process_count,
+        }
+    }
+}
+
+#[tauri::command]
+fn get_app_snapshot(state: State<'_, DesktopState>) -> AppSnapshot {
+    state.snapshot()
+}
+
+#[tauri::command]
+async fn start_mcp_server(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<AppSnapshot, String> {
+    let mut guard = state.server_handle.lock().await;
+    if guard.is_some() {
+        return Ok(state.snapshot());
+    }
+    let handle = start_http_server(
+        state.config.clone(),
+        state.rules.clone(),
+        state.storage.paths().clone(),
+        state.db.clone(),
+        state.auth.clone(),
+        state.process_manager.clone(),
+        state.approval_queue.clone(),
+    )
+    .await
+    .map_err(|e| format!("Failed to start MCP HTTP server: {e}"))?;
+
+    *guard = Some(handle);
+    *state.mcp_running.write().map_err(|e| e.to_string())? = true;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn stop_mcp_server(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<AppSnapshot, String> {
+    let mut guard = state.server_handle.lock().await;
+    if let Some(mut handle) = guard.take() {
+        handle.shutdown();
+    }
+    *state.mcp_running.write().map_err(|e| e.to_string())? = false;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn update_security_mode(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    mode: SecurityMode,
+) -> Result<AppSnapshot, String> {
+    let updated = {
+        let mut cfg = state.config.write().map_err(|e| e.to_string())?;
+        cfg.security_mode = mode;
+        cfg.clone()
+    };
+    state
+        .storage
+        .save_config(&updated)
+        .map_err(|e| e.to_string())?;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn toggle_kill_switch(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    active: bool,
+) -> Result<AppSnapshot, String> {
+    let updated = {
+        let mut cfg = state.config.write().map_err(|e| e.to_string())?;
+        cfg.kill_switch_active = active;
+        cfg.clone()
+    };
+    state
+        .storage
+        .save_config(&updated)
+        .map_err(|e| e.to_string())?;
+
+    if active {
+        // Kill Switch immediately rejects pending approvals and terminates active command process groups
+        state.approval_queue.reject_all_pending();
+        state.process_manager.kill_all_active_commands().await;
+    }
+
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn update_allowed_paths(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    paths: Vec<String>,
+) -> Result<AppSnapshot, String> {
+    let updated = {
+        let mut cfg = state.config.write().map_err(|e| e.to_string())?;
+        cfg.allowed_paths = paths;
+        cfg.clone()
+    };
+    state
+        .storage
+        .save_config(&updated)
+        .map_err(|e| e.to_string())?;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn update_network_settings(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    listen_host: String,
+    listen_port: u16,
+    public_base_url: Option<String>,
+    trust_forwarded_host: bool,
+) -> Result<AppSnapshot, String> {
+    let clean_host = listen_host.trim().to_string();
+    if clean_host.is_empty() || clean_host.parse::<std::net::IpAddr>().is_err() {
+        return Err("Listen host must be a valid IP address (e.g., 127.0.0.1, 0.0.0.0, or Tailscale IP)".into());
+    }
+    if listen_port < 1024 {
+        return Err("Listen port must be >= 1024".into());
+    }
+    let cleaned_url = public_base_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let updated = {
+        let mut cfg = state.config.write().map_err(|e| e.to_string())?;
+        cfg.listen_host = clean_host;
+        cfg.listen_port = listen_port;
+        cfg.public_base_url = cleaned_url;
+        cfg.trust_forwarded_host = trust_forwarded_host;
+        cfg.clone()
+    };
+    state
+        .storage
+        .save_config(&updated)
+        .map_err(|e| e.to_string())?;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn update_passphrase_settings(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    enabled: bool,
+    new_passphrase: Option<String>,
+) -> Result<AppSnapshot, String> {
+    let new_hash = match new_passphrase
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(passphrase::hash_passphrase(raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+
+    let updated = {
+        let mut cfg = state.config.write().map_err(|e| e.to_string())?;
+        if let Some(h) = new_hash {
+            cfg.passphrase_hash = Some(h);
+        }
+        if enabled && cfg.passphrase_hash.is_none() {
+            return Err("Set a master passphrase of at least 10 characters before enabling the fallback channel".into());
+        }
+        cfg.passphrase_channel_enabled = enabled;
+        cfg.clone()
+    };
+    state
+        .storage
+        .save_config(&updated)
+        .map_err(|e| e.to_string())?;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn unlock_passphrase(app: AppHandle, state: State<'_, DesktopState>) -> AppSnapshot {
+    state.auth.unlock_passphrase_guard();
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    snap
+}
+
+#[tauri::command]
+fn get_rules_config(state: State<'_, DesktopState>) -> RulesConfig {
+    state.rules.read().expect("rules lock poisoned").clone()
+}
+
+#[tauri::command]
+fn save_rules_config(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    rules: RulesConfig,
+) -> Result<AppSnapshot, String> {
+    state
+        .storage
+        .save_rules(&rules)
+        .map_err(|e| e.to_string())?;
+    *state.rules.write().map_err(|e| e.to_string())? = rules;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn create_bearer_token(
+    state: State<'_, DesktopState>,
+    name: String,
+    scopes: Vec<String>,
+) -> Result<CreatedBearerToken, String> {
+    state
+        .auth
+        .create_bearer_token(&name, scopes)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_bearer_tokens(state: State<'_, DesktopState>) -> Result<Vec<BearerTokenRecord>, String> {
+    state.auth.list_bearer_tokens().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn revoke_bearer_token(state: State<'_, DesktopState>, id: String) -> Result<bool, String> {
+    state
+        .auth
+        .revoke_bearer_token(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_oauth_clients(state: State<'_, DesktopState>) -> Result<Vec<OAuthClientRecord>, String> {
+    state.auth.list_oauth_clients().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn revoke_oauth_client(state: State<'_, DesktopState>, client_id: String) -> Result<bool, String> {
+    state
+        .auth
+        .revoke_oauth_client(&client_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_pending_oauth_approvals(state: State<'_, DesktopState>) -> Vec<PendingOAuthApproval> {
+    state.auth.list_pending_oauth_approvals()
+}
+
+#[tauri::command]
+fn approve_oauth_request(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    approval_id: String,
+    pairing_code: String,
+    granted_scopes: Vec<String>,
+) -> Result<AppSnapshot, String> {
+    state
+        .auth
+        .approve_oauth_by_desktop(&approval_id, &pairing_code, granted_scopes)?;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn reject_oauth_request(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    approval_id: String,
+) -> Result<AppSnapshot, String> {
+    state.auth.reject_oauth_by_desktop(&approval_id)?;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn list_pending_tool_approvals(state: State<'_, DesktopState>) -> Vec<PendingToolApproval> {
+    state.approval_queue.list_pending()
+}
+
+#[tauri::command]
+fn resolve_tool_approval(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    approval_id: String,
+    decision: ApprovalDecision,
+) -> Result<AppSnapshot, String> {
+    state.approval_queue.resolve_approval(&approval_id, decision)?;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn list_bg_processes(state: State<'_, DesktopState>) -> Vec<BackgroundProcessInfo> {
+    state.process_manager.list_processes()
+}
+
+#[tauri::command]
+fn read_bg_process_logs(
+    state: State<'_, DesktopState>,
+    process_id: String,
+    tail_lines: Option<usize>,
+) -> Result<ProcessLogsResult, String> {
+    state
+        .process_manager
+        .read_logs(&process_id, tail_lines, None)
+}
+
+#[tauri::command]
+async fn stop_bg_process(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    process_id: String,
+) -> Result<BackgroundProcessInfo, String> {
+    let info = state.process_manager.stop_process(&process_id).await?;
+    let _ = app.emit("workport://state-changed", &state.snapshot());
+    Ok(info)
+}
+
+#[tauri::command]
+async fn stop_all_bg_processes(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<usize, String> {
+    let count = state.process_manager.stop_all_processes().await;
+    let _ = app.emit("workport://state-changed", &state.snapshot());
+    Ok(count)
+}
+
+#[tauri::command]
+fn list_memories(state: State<'_, DesktopState>) -> Vec<MemoryMeta> {
+    memory::list_memories(&state.storage.paths().memory_dir, None)
+}
+
+#[tauri::command]
+fn read_memory(state: State<'_, DesktopState>, name: String) -> Result<MemoryDocument, String> {
+    memory::read_memory(&state.storage.paths().memory_dir, &name)
+}
+
+#[tauri::command]
+fn write_memory(
+    state: State<'_, DesktopState>,
+    name: String,
+    title: String,
+    content: String,
+    tags: Vec<String>,
+) -> Result<MemoryDocument, String> {
+    memory::write_memory(
+        &state.storage.paths().memory_dir,
+        &name,
+        &title,
+        &content,
+        &tags,
+        "user",
+    )
+}
+
+#[tauri::command]
+fn delete_memory(state: State<'_, DesktopState>, name: String) -> Result<(), String> {
+    memory::delete_memory(&state.storage.paths().memory_dir, &name)
+}
+
+#[tauri::command]
+fn list_recent_audit_logs(
+    state: State<'_, DesktopState>,
+    limit: Option<i64>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    state
+        .db
+        .list_recent_audit_logs(limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "open", "Open Workport", true, None::<&str>)?;
+    let mode_rule =
+        MenuItem::with_id(app, "mode_rule", "Mode: Rule", true, None::<&str>)?;
+    let mode_auto = MenuItem::with_id(app, "mode_auto", "Mode: Auto", true, None::<&str>)?;
+    let kill_item =
+        MenuItem::with_id(app, "toggle_kill", "Toggle Kill Switch", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Workport", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[&open_item, &sep, &mode_rule, &mode_auto, &kill_item, &sep, &quit_item],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id("workport-tray")
+        .menu(&menu)
+        .tooltip("Workport - Local MCP Server")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main_window(app),
+            "mode_rule" => {
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    let _ = update_security_mode(app.clone(), state, SecurityMode::RuleBased);
+                }
+            }
+            "mode_auto" => {
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    let _ = update_security_mode(app.clone(), state, SecurityMode::AutoApprove);
+                }
+            }
+            "toggle_kill" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = app_clone.try_state::<DesktopState>() {
+                        let next = !state
+                            .config
+                            .read()
+                            .map(|c| c.kill_switch_active)
+                            .unwrap_or(false);
+                        let _ = toggle_kill_switch(app_clone.clone(), state, next).await;
+                    }
+                });
+            }
+            "quit" => {
+                info!("Exiting Workport via tray menu; cleaning up background processes...");
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = app_clone.try_state::<DesktopState>() {
+                        state.approval_queue.reject_all_pending();
+                        state.process_manager.kill_all_active_commands().await;
+                        state.process_manager.stop_all_processes().await;
+                    }
+                    app_clone.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "workport_core=info,workport_desktop_lib=info".into()),
+        )
+        .init();
+
+    let state = DesktopState::initialize().expect("Failed to initialize Workport state");
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .setup(|app| {
+            setup_tray(app.handle())?;
+
+            let app_handle = app.handle().clone();
+            if let Some(st) = app.try_state::<DesktopState>() {
+                let h1 = app_handle.clone();
+                st.auth.set_on_pending_callback(Arc::new(move |pending| {
+                    show_main_window(&h1);
+                    let _ = h1.emit("workport://oauth-pending", &pending);
+                    if let Some(state_ref) = h1.try_state::<DesktopState>() {
+                        let _ = h1.emit("workport://state-changed", &state_ref.snapshot());
+                    }
+                }));
+
+                let h2 = app_handle.clone();
+                st.approval_queue
+                    .set_on_pending_callback(Arc::new(move |pending| {
+                        show_main_window(&h2);
+                        let _ = h2.emit("workport://tool-approval-pending", &pending);
+                        if let Some(state_ref) = h2.try_state::<DesktopState>() {
+                            let _ = h2.emit("workport://state-changed", &state_ref.snapshot());
+                        }
+                    }));
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_snapshot,
+            start_mcp_server,
+            stop_mcp_server,
+            update_security_mode,
+            toggle_kill_switch,
+            update_allowed_paths,
+            update_network_settings,
+            update_passphrase_settings,
+            unlock_passphrase,
+            get_rules_config,
+            save_rules_config,
+            create_bearer_token,
+            list_bearer_tokens,
+            revoke_bearer_token,
+            list_oauth_clients,
+            revoke_oauth_client,
+            list_pending_oauth_approvals,
+            approve_oauth_request,
+            reject_oauth_request,
+            list_pending_tool_approvals,
+            resolve_tool_approval,
+            list_bg_processes,
+            read_bg_process_logs,
+            stop_bg_process,
+            stop_all_bg_processes,
+            list_memories,
+            read_memory,
+            write_memory,
+            delete_memory,
+            list_recent_audit_logs,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Failed to start Workport Tauri application");
+}
