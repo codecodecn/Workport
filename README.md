@@ -28,7 +28,7 @@
 
 ## Integration Guides
 
-- [Gemini Integration Guide](docs/guides/gemini.md) — Connect Gemini (Gemini CLI or remote MCP clients) via Bearer Token or OAuth 2.1.
+- [Gemini Integration Guide](docs/guides/gemini.md) — Connect Gemini (Web / App) to your local dev environment via OAuth 2.1.
 - More client guides coming soon (PRs welcome).
 
 ---
@@ -53,10 +53,24 @@ cargo check --workspace
 pnpm build
 ```
 
-### Bundling macOS App (`.app` / `.dmg`)
+### Bundling & Signing macOS DMG (`.app` / `.dmg`)
 ```bash
-pnpm tauri build --bundles app,dmg
+# Build and sign .app + drag-to-Applications .dmg with your local Developer ID certificate
+make dmg
+
+# Optional overrides:
+# make dmg TARGET=universal-apple-darwin
+# make dmg APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)"
 ```
+
+### Automated Releases (GitHub Actions)
+Pushing a version tag matching `v*.*.*` (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build macOS DMGs (`aarch64-apple-darwin` & `x86_64-apple-darwin`), generate `SHA256SUMS.txt`, and publish them to GitHub Releases.
+
+To enable Developer ID signing (and optional Apple notarization) in CI, configure these repository secrets:
+- `APPLE_CERTIFICATE`: Base64-encoded `.p12` Developer ID Application certificate (`base64 -i cert.p12 | pbcopy`)
+- `APPLE_CERTIFICATE_PASSWORD`: Password for the `.p12` certificate
+- `APPLE_SIGNING_IDENTITY`: *(Optional)* Signing identity name (auto-detected from the imported certificate if omitted)
+- *(Optional Notarization)* `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` (or `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_PRIVATE_KEY` base64-encoded `.p8`)
 
 ---
 

@@ -1,17 +1,17 @@
 # Connecting Gemini to Workport
 
-This guide walks through connecting **Gemini Web** or **Gemini CLI** to a running **Workport** instance over MCP Streamable HTTP.
+This is the most direct and fully compliant way to use your **Gemini app** quota for local development via Gemini's official MCP connector:
 
-> **Direct connection only (no relay):** Workport does not include any traffic relay or cloud forwarding service. Your Gemini client connects directly to your Workport instance over your own network (e.g., a public server with reverse proxy / `frp`, **Tailscale**, Cloudflare Tunnel, or `ngrok`).
+1. **No reverse engineering or traffic forwarding**: Unlike unofficial reverse-engineered proxies that violate Google's Terms of Service, Workport uses the official MCP Streamable HTTP protocol.
+2. **No cross-app bridging or context loss**: You develop directly inside the native Gemini web/app interface without shuttling prompts across separate apps—preserving full conversation context and native features.
+3. **Direct connection only (no relay)**: Workport includes no traffic relay or cloud forwarding service. Your Gemini client connects directly to your Workport instance over your own network (e.g., a public server with reverse proxy / `frp`, **Tailscale**, Cloudflare Tunnel, or `ngrok`).
 
 ---
 
 ## Prerequisites
 
 1. **Workport Desktop** is running on the machine hosting your target development environment.
-2. **Direct network reachability** is ready:
-   - **Gemini Web → Local Dev Environment**: Expose local `127.0.0.1:18765` over HTTPS using your own infrastructure (e.g., `tailscale funnel 18765`, `frp` + Nginx/Caddy with TLS, Cloudflare Tunnel, or `ngrok http 18765`).
-   - **Gemini CLI → Remote Dev Environment**: Connect over a private **Tailscale** tailnet or your own public HTTPS domain.
+2. **Public HTTPS reachability** is ready: expose local `127.0.0.1:18765` over HTTPS using your own infrastructure (e.g., `tailscale funnel 18765`, `frp` + Nginx/Caddy with TLS, Cloudflare Tunnel, or `ngrok http 18765`).
 
 ---
 
@@ -29,15 +29,9 @@ This guide walks through connecting **Gemini Web** or **Gemini CLI** to a runnin
 
    ![Configure network and start Workport](images/gemini/00-network-start.jpg)
 
-3. **Authentication**:
-   - **Gemini Web**: Uses **OAuth 2.1** automatically—no manual token creation needed.
-   - **Gemini CLI / private Tailscale**: Optionally create a scoped **Bearer Token** (`wp_live_...`) under **Credentials**, or use OAuth 2.1.
-
 ---
 
-## Step 2: Connect Gemini
-
-### Option A: Gemini Web (Step-by-Step)
+## Step 2: Connect in Gemini
 
 1. In Gemini, open the left sidebar and click **More → Customize**.
 
@@ -63,49 +57,12 @@ This guide walks through connecting **Gemini Web** or **Gemini CLI** to a runnin
 
 ---
 
-### Option B: Gemini CLI
-
-#### Using a Static Bearer Token (recommended for CLI / Tailscale)
-
-Add Workport to `~/.gemini/settings.json`:
-
-```json
-{
-  "mcpServers": {
-    "workport": {
-      "httpUrl": "https://your-domain.example.com/mcp",
-      "headers": {
-        "Authorization": "Bearer wp_live_YOUR_TOKEN_HERE"
-      }
-    }
-  }
-}
-```
-
-> For local or private Tailscale connections without a public domain, replace the URL with `http://127.0.0.1:18765/mcp` (or your Tailscale endpoint). Workport validates the `Host` header against `localhost`, `127.0.0.1`, or your configured `Public Base URL`.
-
-#### Using OAuth 2.1
-
-```json
-{
-  "mcpServers": {
-    "workport": {
-      "httpUrl": "https://your-domain.example.com/mcp"
-    }
-  }
-}
-```
-
-When prompted in the browser, review the requested permissions (and enter your master passphrase if enabled) and click **Approve**.
-
----
-
-## Step 3: Add Workport Skill / Instructions (Recommended)
+## Step 3: Add Workport Skill (Recommended)
 
 To anchor session bootstrap (`get_environment_info`), memory hygiene, and approval etiquette:
 
 1. Open **Workport Desktop → Skill** and copy the `SKILL.md` template (also available in [docs/CLIENT_INSTRUCTIONS.md](../CLIENT_INSTRUCTIONS.md)).
-2. Add it to Gemini's **Customize → Skills** tab (for Gemini Web) or your project's `GEMINI.md` (for Gemini CLI).
+2. Add it to Gemini under **Customize → Skills**.
 
 ---
 
