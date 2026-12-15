@@ -1,49 +1,79 @@
 # Connecting Gemini to Workport
 
-This guide walks through connecting **Gemini** (such as **Gemini CLI** or any Gemini client supporting **MCP Streamable HTTP**) to a running **Workport** instance.
+This guide walks through connecting **Gemini Web** or **Gemini CLI** to a running **Workport** instance over MCP Streamable HTTP.
 
-> **Direct connection only (no relay):** Workport does not include any traffic relay or cloud forwarding service. Your Gemini client connects directly to your Workport instance over your own network (e.g., your own public server + reverse proxy / `frp`, or `Tailscale`).
+> **Direct connection only (no relay):** Workport does not include any traffic relay or cloud forwarding service. Your Gemini client connects directly to your Workport instance over your own network (e.g., a public server with reverse proxy / `frp`, **Tailscale**, Cloudflare Tunnel, or `ngrok`).
 
 ---
 
 ## Prerequisites
 
-1. **Workport Desktop** is installed and running on the machine that hosts your target development environment (your laptop, home workstation, or remote server).
-2. **Direct network reachability** is ready between Gemini and Workport:
-   - **Remote Gemini → Local Dev Environment**: Expose local `127.0.0.1:18765` over HTTPS using your own infrastructure (for example, `tailscale funnel 18765`, `frp` + Nginx/Caddy with TLS, Cloudflare Tunnel, or `ngrok http 18765`).
-   - **Local Gemini CLI → Remote Dev Environment**: Connect over a private **Tailscale** network (`http://<tailscale-ip>:18765/mcp` or HTTPS via Tailscale) or your own public HTTPS domain.
+1. **Workport Desktop** is running on the machine hosting your target development environment.
+2. **Direct network reachability** is ready:
+   - **Gemini Web → Local Dev Environment**: Expose local `127.0.0.1:18765` over HTTPS using your own infrastructure (e.g., `tailscale funnel 18765`, `frp` + Nginx/Caddy with TLS, Cloudflare Tunnel, or `ngrok http 18765`).
+   - **Gemini CLI → Remote Dev Environment**: Connect over a private **Tailscale** tailnet or your own public HTTPS domain.
 
 ---
 
-## Step 1: Configure Workport
+## Step 1: Configure Workport Desktop
 
-1. Open **Workport Desktop** and go to **Allowed Paths**.
-   - Add the project directories you want Gemini to access.
-2. Go to **Network**:
-   - Confirm the listen port (default: `18765`).
-   - If connecting over a public HTTPS domain, set **Public Base URL** to your exact public origin (for example, `https://workport.example.com`, without a trailing `/mcp`).
-   - Click **Save**, then click **Start** in the top bar to start the MCP server.
-3. Choose an authentication method:
-   - **OAuth 2.1 (recommended for public HTTPS / interactive clients)**: Works out of the box once `Public Base URL` is set. You will verify authorization with a 6-digit pairing code in the Workport desktop popup.
-   - **Static Bearer Token (recommended for CLI & private Tailscale networks)**: Open the authentication section in Workport, click **New Bearer Token**, select only the scopes you need (e.g., `tools:read`, `tools:write`, `tools:exec`, `memory:read`, `memory:write`), and copy the generated `wp_live_...` token.
+1. **Add Allowed Paths**: Open **Paths** in the left sidebar and click **Choose Folder** or **+ Add Path** to add the project directories MCP is allowed to access.
+
+   ![Configure allowed paths in Workport](images/gemini/00-allowed-paths.png)
+
+2. **Configure Network & Start**:
+   - Open **Network** in the left sidebar.
+   - Set **Listen Host** (e.g. `127.0.0.1` for local tunnel, or `0.0.0.0` for LAN / Tailscale) and **Listen Port** (default `18765`).
+   - Enter your **Public Base URL** (your public HTTPS domain or IP, without a trailing `/mcp`).
+   - Click **Save**, then click **Start** in the top-left bar to start the MCP server.
+
+   ![Configure network and start Workport](images/gemini/00-network-start.jpg)
+
+3. **Authentication**:
+   - **Gemini Web**: Uses **OAuth 2.1** automatically—no manual token creation needed.
+   - **Gemini CLI / private Tailscale**: Optionally create a scoped **Bearer Token** (`wp_live_...`) under **Credentials**, or use OAuth 2.1.
 
 ---
 
 ## Step 2: Connect Gemini
 
-### Option A: Gemini CLI
+### Option A: Gemini Web (Step-by-Step)
 
-You can connect Gemini CLI to Workport over MCP Streamable HTTP using either a **Bearer Token** or **OAuth 2.1**.
+1. In Gemini, open the left sidebar and click **More → Customize**.
+
+   ![Open Customize in Gemini](images/gemini/01-customize.jpg)
+
+2. Switch to the **Connectors** tab, click **+ Custom** in the top-right corner, enter your **MCP Server URL** (`https://your-domain.example.com/mcp`), and click **Next**.
+
+   ![Add custom MCP server in Gemini Connectors](images/gemini/02-add-connector.png)
+
+3. On the **Workport MCP Authorization** page:
+   - Confirm the redirect host is `oauth-redirect.googleusercontent.com`.
+   - Select the permissions you want to grant (and enter your master passphrase if enabled), then click **Approve**.
+
+   ![Approve Workport MCP permissions](images/gemini/03-oauth-approve.png)
+
+4. Back in Gemini, name your custom app (e.g. `Workport`), confirm that all **18 actions** are synced, and click **Connect**.
+
+   ![Save and connect Workport custom app](images/gemini/04-save-connect.png)
+
+5. Start a new chat and mention **Workport** in your prompt (for example, `use Workport, list my projects`).
+
+   ![Use Workport in Gemini chat](images/gemini/05-start-using.jpg)
+
+---
+
+### Option B: Gemini CLI
 
 #### Using a Static Bearer Token (recommended for CLI / Tailscale)
 
-Add Workport to your `~/.gemini/settings.json`:
+Add Workport to `~/.gemini/settings.json`:
 
 ```json
 {
   "mcpServers": {
     "workport": {
-      "httpUrl": "https://workport.example.com/mcp",
+      "httpUrl": "https://your-domain.example.com/mcp",
       "headers": {
         "Authorization": "Bearer wp_live_YOUR_TOKEN_HERE"
       }
@@ -52,65 +82,35 @@ Add Workport to your `~/.gemini/settings.json`:
 }
 ```
 
-> If you are connecting locally or over a private Tailscale tailnet without a public domain, replace `https://workport.example.com/mcp` with `http://127.0.0.1:18765/mcp` (or your Tailscale HTTPS/HTTP endpoint). Note that Workport validates the `Host` header against `localhost`, `127.0.0.1`, or your configured `Public Base URL`.
+> For local or private Tailscale connections without a public domain, replace the URL with `http://127.0.0.1:18765/mcp` (or your Tailscale endpoint). Workport validates the `Host` header against `localhost`, `127.0.0.1`, or your configured `Public Base URL`.
 
 #### Using OAuth 2.1
-
-If your Gemini CLI version supports MCP OAuth 2.1 discovery, configure the HTTPS endpoint without a static header:
 
 ```json
 {
   "mcpServers": {
     "workport": {
-      "httpUrl": "https://workport.example.com/mcp"
+      "httpUrl": "https://your-domain.example.com/mcp"
     }
   }
 }
 ```
 
-When Gemini CLI initiates OAuth:
-1. It discovers `/.well-known/oauth-protected-resource` and opens the Workport authorization page in your browser.
-2. Note the **6-digit pairing code** shown in the browser.
-3. Enter that 6-digit code in the **Workport Desktop** approval modal, review/narrow the requested scopes, and click **Approve**.
-
-### Option B: Remote Gemini / Web MCP Clients
-
-For remote web clients that support custom **Streamable HTTP MCP** servers with OAuth 2.1:
-
-1. Add a new MCP server with the URL:
-   ```text
-   https://workport.example.com/mcp
-   ```
-2. Complete the OAuth 2.1 flow when prompted:
-   - Review the client `redirect_uri` host on the Workport browser page.
-   - Copy the **6-digit pairing code** and confirm it inside the **Workport Desktop** approval modal.
-   - *(Optional)* If you are away from the desktop machine, you can enable the Master Passphrase fallback in Workport's authentication settings beforehand.
+When prompted in the browser, review the requested permissions (and enter your master passphrase if enabled) and click **Approve**.
 
 ---
 
-## Step 3: Add Workport Instructions (Recommended)
+## Step 3: Add Workport Skill / Instructions (Recommended)
 
-To help Gemini bootstrap each session cleanly (calling `get_environment_info` first, loading workspace memories selectively, and respecting desktop approvals):
+To anchor session bootstrap (`get_environment_info`), memory hygiene, and approval etiquette:
 
 1. Open **Workport Desktop → Skill** and copy the `SKILL.md` template (also available in [docs/CLIENT_INSTRUCTIONS.md](../CLIENT_INSTRUCTIONS.md)).
-2. Paste it into your Gemini client's Skills directory, system instructions, or project `GEMINI.md`.
-
----
-
-## Step 4: Verify the Connection
-
-Start a new Gemini session and send a quick read-only prompt:
-
-> "Use Workport to call `get_environment_info` and show me the allowed workspace paths and current Git status."
-
-Expected behavior:
-- Gemini calls `get_environment_info` and returns your allowed directories, toolchains, and Git status.
-- Subsequent write actions (`edit_file`, `write_file`, `manage_file`) or command executions (`run_command`, `start_background_process`) will trigger real-time approval modals in Workport Desktop according to your rules.
+2. Add it to Gemini's **Customize → Skills** tab (for Gemini Web) or your project's `GEMINI.md` (for Gemini CLI).
 
 ---
 
 ## Troubleshooting
 
-- **`403 Forbidden` on `/mcp`**: Workport blocks unrecognized `Host` headers to prevent DNS rebinding. Make sure **Public Base URL** in **Network** matches the exact hostname you are connecting to (and enable *Trust `X-Forwarded-Host`* only if your reverse proxy rewrites the host header).
-- **OAuth tokens stop working after changing domain/tunnel URL**: Changing `Public Base URL` intentionally invalidates previously issued OAuth tokens (`aud` binding). Re-authorize the client from Gemini.
-- **Non-local OAuth `redirect_uri` rejected**: Workport enforces HTTPS for all non-localhost OAuth redirect URIs per MCP OAuth 2.1 security requirements.
+- **`403 Forbidden` on `/mcp`**: Ensure **Public Base URL** in **Network** matches the exact hostname you are connecting to (enable *Trust `X-Forwarded-Host`* only if your reverse proxy rewrites the host header).
+- **OAuth stops working after changing domain/tunnel URL**: Changing `Public Base URL` intentionally invalidates existing OAuth tokens (`aud` binding); re-connect from Gemini.
+- **Non-local OAuth `redirect_uri` rejected**: Workport enforces HTTPS for all non-localhost redirect URIs per MCP OAuth 2.1 requirements.
