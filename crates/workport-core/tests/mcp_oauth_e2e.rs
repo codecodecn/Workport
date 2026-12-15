@@ -77,6 +77,58 @@ async fn unauthenticated_mcp_returns_401_with_resource_metadata_and_blocks_bad_h
         .unwrap();
     assert!(www.contains("https://dev.example.com/.well-known/oauth-protected-resource"));
 
+    // 1b. Unauthenticated /mcp probe without Content-Type or JSON body must still return 401 (not 415)
+    let bare_probe = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::HOST, "dev.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.router.clone().oneshot(bare_probe).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let www = resp
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(www.contains("https://dev.example.com/.well-known/oauth-protected-resource"));
+
+    // 1c. Path-prefixed / OIDC discovery aliases return 200 with valid metadata
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/mcp/.well-known/oauth-protected-resource",
+    ] {
+        let r = Request::builder()
+            .uri(path)
+            .header(header::HOST, "dev.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = h.router.clone().oneshot(r).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+        let body = read_json(resp).await;
+        assert_eq!(body["resource"], "https://dev.example.com/mcp");
+    }
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-authorization-server/mcp",
+        "/mcp/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+        "/.well-known/openid-configuration/mcp",
+        "/mcp/.well-known/openid-configuration",
+    ] {
+        let r = Request::builder()
+            .uri(path)
+            .header(header::HOST, "dev.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = h.router.clone().oneshot(r).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+        let body = read_json(resp).await;
+        assert_eq!(body["issuer"], "https://dev.example.com");
+    }
+
     // 2. Invalid Host (DNS Rebinding) returns 403
     let bad_host = Request::builder()
         .method(Method::GET)

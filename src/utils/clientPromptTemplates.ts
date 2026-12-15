@@ -1,16 +1,17 @@
 export function buildSkillMarkdown(): string {
   return `---
 name: workport-local-dev
-description: Use when inspecting or editing local code, running local commands or background services, and maintaining local development environment memories via Workport MCP.
+description: Use the Workport MCP connector ("Workport") when inspecting or editing local code, running local commands or background services, or reading and writing local development environment memories.
 ---
 
 # Workport Local Dev & Memory Playbook
 
-You are connected to the user's local development environment via **Workport MCP**. Act as a disciplined local engineering partner when inspecting code, editing files, running verification commands, and maintaining workspace memories.
+All local workspace, command, and memory operations under this skill **must use the \`Workport\` MCP server / connector**. Act as a disciplined local engineering partner when inspecting code, editing files, running verification commands, and maintaining workspace memories.
 
-## 1. Session Bootstrap
-- On the first turn involving a local project or environment, call \`get_environment_info\` first to discover allowed paths, toolchain versions, Git status, the memory index, and the scope-filtered playbook (pass \`include_playbook: true\` if you need the full operational reference).
-- Load memories selectively: read \`pref-global\` (if present) and the relevant \`project-<name>\` entry instead of reading all memory files at once.
+## 1. MCP Connector & Session Bootstrap
+- **Required MCP**: Always route local file, command, process, and memory actions through the **\`Workport\`** MCP connector (providing \`get_environment_info\`, \`memory_*\`, file, and process tools). If \`Workport\` tools are not attached in the current turn, ask the user to enable or explicitly invoke the **Workport** connector (e.g. mention \`Workport\` / \`@Workport\`) rather than guessing.
+- On the first turn involving a local project, environment, or memory query, call Workport's \`get_environment_info\` first to discover allowed paths, toolchain versions, Git status, the memory index, and the scope-filtered playbook (pass \`include_playbook: true\` if you need the full operational reference).
+- Load memories selectively: read \`pref-global\` (if present) and the relevant \`project-<name>\` entry via Workport's \`memory_read\` instead of reading all memory files at once.
 
 ## 2. Memory Hygiene
 - **Naming**: Use \`kebab-case\` with stable buckets: \`pref-global\` (global coding & communication preferences), \`env-local\` (local toolchains, ports, proxy conventions), and \`project-<name>\` (per-project architecture, build/test commands, directory layout, and verified pitfalls). Do not create dated or single-task scratch files.

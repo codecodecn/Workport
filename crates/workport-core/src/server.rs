@@ -86,7 +86,35 @@ pub fn build_router(
             get(oauth_protected_resource_metadata),
         )
         .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth_protected_resource_metadata),
+        )
+        .route(
+            "/mcp/.well-known/oauth-protected-resource",
+            get(oauth_protected_resource_metadata),
+        )
+        .route(
             "/.well-known/oauth-authorization-server",
+            get(oauth_authorization_server_metadata),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            get(oauth_authorization_server_metadata),
+        )
+        .route(
+            "/mcp/.well-known/oauth-authorization-server",
+            get(oauth_authorization_server_metadata),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(oauth_authorization_server_metadata),
+        )
+        .route(
+            "/.well-known/openid-configuration/mcp",
+            get(oauth_authorization_server_metadata),
+        )
+        .route(
+            "/mcp/.well-known/openid-configuration",
             get(oauth_authorization_server_metadata),
         )
         .route("/oauth/register", post(oauth_register_handler))
@@ -604,11 +632,38 @@ fn authenticate_request(
 async fn mcp_post_handler(
     State(state): State<HttpServerState>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcRequest>,
+    body: Bytes,
 ) -> Response {
     let identity = match authenticate_request(&state, &headers) {
         Ok(id) => id,
         Err(resp) => return resp,
+    };
+
+    let content_type_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            let mime = v.split(';').next().unwrap_or("").trim();
+            mime.eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false);
+    if !content_type_ok {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected request with `Content-Type: application/json`",
+        )
+            .into_response();
+    }
+
+    let req: JsonRpcRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid JSON-RPC request: {err}") })),
+            )
+                .into_response();
+        }
     };
 
     let session_id = headers
