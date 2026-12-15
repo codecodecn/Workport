@@ -26,7 +26,7 @@ onUnmounted(() => {
     role="dialog"
     aria-modal="true"
     aria-labelledby="auto-mode-modal-title"
-    class="fixed inset-0 z-50 bg-zinc-900/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+    class="fixed inset-0 z-50 bg-paper-50/75 backdrop-blur-md flex items-center justify-center p-4"
     @click.self="emit('cancel')"
   >
     <div class="w-full max-w-md bg-white border border-zinc-200 rounded-2xl shadow-2xl p-6 space-y-4">

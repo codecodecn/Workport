@@ -27,6 +27,10 @@ impl Default for SecurityMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Static application configuration (~/.workport/config.json)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -38,8 +42,8 @@ pub struct AppConfig {
     pub default_working_dir: Option<String>,
     pub security_mode: SecurityMode,
     pub kill_switch_active: bool,
-    pub passphrase_channel_enabled: bool,
-    pub passphrase_hash: Option<String>,
+    #[serde(default = "default_true")]
+    pub oauth_pairing_enabled: bool,
     pub approval_timeout_secs: u64,
     pub max_background_processes: usize,
 }
@@ -55,8 +59,7 @@ impl Default for AppConfig {
             default_working_dir: None,
             security_mode: SecurityMode::RuleBased,
             kill_switch_active: false,
-            passphrase_channel_enabled: false,
-            passphrase_hash: None,
+            oauth_pairing_enabled: true,
             approval_timeout_secs: 60,
             max_background_processes: 10,
         }

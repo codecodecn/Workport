@@ -12,7 +12,7 @@
 
 - **MCP Streamable HTTP (`/mcp`)**: Identity-bound `Mcp-Session-Id`, protocol version negotiation, and SSE keep-alive (`notifications/progress` / `: ping`).
 - **Dual Authentication**:
-  - **OAuth 2.1**: `/.well-known/*` discovery, RFC 7591 DCR, PKCE `S256`, RFC 8707 `resource` binding, refresh token rotation, and **in-browser confirmation** (with optional master passphrase protection).
+  - **OAuth 2.1**: `/.well-known/*` discovery, RFC 7591 DCR, PKCE `S256`, RFC 8707 `resource` binding, refresh token rotation, **6-digit desktop pairing code** approval, and a toggle to pause new pairing requests.
   - **Bearer Tokens**: Fine-grained scopes, instant revocation, stored as Keychain-keyed **HMAC-SHA256** digests.
 - **Defense-in-Depth Security**:
   - Path whitelist (component matching, case/NFC normalization, `O_NOFOLLOW_ANY` symlink guard, ancestor-move prevention, hard-locked `~/.workport/`).

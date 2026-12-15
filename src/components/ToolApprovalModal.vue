@@ -78,7 +78,7 @@ async function copyParams() {
     role="dialog"
     aria-modal="true"
     aria-labelledby="tool-approval-title"
-    class="fixed inset-0 z-50 bg-zinc-900/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+    class="fixed inset-0 z-50 bg-paper-50/75 backdrop-blur-md flex items-center justify-center p-4"
   >
     <div
       class="w-full max-w-xl bg-white border border-zinc-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"

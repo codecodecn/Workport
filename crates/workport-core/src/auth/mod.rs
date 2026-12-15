@@ -1,11 +1,9 @@
-pub mod passphrase;
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -67,7 +65,7 @@ pub struct CreatedBearerToken {
     pub raw_token: String,
 }
 
-/// Pending OAuth authorization request metadata.
+/// Pending OAuth authorization request pushed to the desktop UI (includes 6-digit pairing code for the user to enter in the browser).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingOAuthApproval {
     pub approval_id: String,
@@ -75,18 +73,20 @@ pub struct PendingOAuthApproval {
     pub client_name: String,
     pub redirect_uri: String,
     pub redirect_host: String,
+    pub pairing_code: String,
     pub requested_scopes: Vec<String>,
     pub resource: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
-/// Internal pending OAuth record (holds browser cookie and CSRF token for web confirmation).
+/// Internal pending OAuth record (holds browser cookie, CSRF token, and failed attempt counter).
 #[derive(Debug, Clone)]
 pub(crate) struct InternalPendingApproval {
     pub public: PendingOAuthApproval,
     pub browser_cookie: String,
     pub csrf_token: String,
+    pub failed_attempts: u32,
     pub state: Option<String>,
     pub code_challenge: String,
     pub decision: ApprovalOutcome,
@@ -144,71 +144,11 @@ impl SlidingWindowLimiter {
     }
 }
 
-/// Global brute-force guard for master passphrase (IP-independent).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PassphraseGuardStatus {
-    pub failed_attempts: u32,
-    pub locked: bool,
-    pub next_retry_at: Option<DateTime<Utc>>,
-}
+/// Desktop notification callback triggered when a new OAuth request is queued.
+pub type OAuthPendingCallback = Arc<dyn Fn(PendingOAuthApproval) + Send + Sync>;
 
-struct PassphraseGuard {
-    failed_attempts: u32,
-    locked: bool,
-    next_retry_at: Option<DateTime<Utc>>,
-}
-
-impl PassphraseGuard {
-    const MAX_ATTEMPTS: u32 = 5;
-
-    fn new() -> Self {
-        Self {
-            failed_attempts: 0,
-            locked: false,
-            next_retry_at: None,
-        }
-    }
-
-    fn status(&self) -> PassphraseGuardStatus {
-        PassphraseGuardStatus {
-            failed_attempts: self.failed_attempts,
-            locked: self.locked,
-            next_retry_at: self.next_retry_at,
-        }
-    }
-
-    fn check_allowed(&self) -> std::result::Result<(), String> {
-        if self.locked {
-            return Err("Master passphrase locked after too many failed attempts; unlock in Workport Desktop".into());
-        }
-        if let Some(retry_at) = self.next_retry_at {
-            let now = Utc::now();
-            if now < retry_at {
-                let wait = (retry_at - now).num_seconds().max(1);
-                return Err(format!("Please wait {wait} seconds before retrying"));
-            }
-        }
-        Ok(())
-    }
-
-    fn record_failure(&mut self) {
-        self.failed_attempts += 1;
-        if self.failed_attempts >= Self::MAX_ATTEMPTS {
-            self.locked = true;
-            self.next_retry_at = None;
-        } else {
-            // Exponential backoff: 2s, 4s, 8s, 16s
-            let backoff_secs = 1i64 << self.failed_attempts.min(5);
-            self.next_retry_at = Some(Utc::now() + Duration::seconds(backoff_secs));
-        }
-    }
-
-    fn reset(&mut self) {
-        self.failed_attempts = 0;
-        self.locked = false;
-        self.next_retry_at = None;
-    }
-}
+/// Desktop notification callback triggered when a pending OAuth request is resolved (approved, denied, or invalidated).
+pub type OAuthResolvedCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Authentication and OAuth 2.1 state manager.
 pub struct AuthManager {
@@ -219,10 +159,13 @@ pub struct AuthManager {
     auth_codes: Mutex<HashMap<String, IssuedAuthCode>>,
     register_limiter: Mutex<SlidingWindowLimiter>,
     authorize_limiter: Mutex<SlidingWindowLimiter>,
-    passphrase_guard: Mutex<PassphraseGuard>,
+    on_pending: RwLock<Option<OAuthPendingCallback>>,
+    on_resolved: RwLock<Option<OAuthResolvedCallback>>,
 }
 
 impl AuthManager {
+    const MAX_PAIRING_ATTEMPTS: u32 = 5;
+
     pub fn new(db: Arc<Database>, hmac_key: [u8; 32], config: Arc<RwLock<AppConfig>>) -> Self {
         Self {
             db,
@@ -232,7 +175,22 @@ impl AuthManager {
             auth_codes: Mutex::new(HashMap::new()),
             register_limiter: Mutex::new(SlidingWindowLimiter::new(Duration::minutes(1), 20)),
             authorize_limiter: Mutex::new(SlidingWindowLimiter::new(Duration::minutes(1), 15)),
-            passphrase_guard: Mutex::new(PassphraseGuard::new()),
+            on_pending: RwLock::new(None),
+            on_resolved: RwLock::new(None),
+        }
+    }
+
+    pub fn set_on_pending_callback(&self, cb: OAuthPendingCallback) {
+        *self.on_pending.write().expect("on_pending lock poisoned") = Some(cb);
+    }
+
+    pub fn set_on_resolved_callback(&self, cb: OAuthResolvedCallback) {
+        *self.on_resolved.write().expect("on_resolved lock poisoned") = Some(cb);
+    }
+
+    fn notify_resolved(&self, approval_id: &str) {
+        if let Some(cb) = self.on_resolved.read().expect("on_resolved poisoned").as_ref() {
+            cb(approval_id.to_string());
         }
     }
 
@@ -372,6 +330,13 @@ impl AuthManager {
         client_name: Option<String>,
         redirect_uris: Vec<String>,
     ) -> std::result::Result<OAuthClientRecord, (u16, String)> {
+        if !self.config.read().expect("config poisoned").oauth_pairing_enabled {
+            return Err((
+                403,
+                "OAuth pairing requests are currently disabled in Workport Desktop".into(),
+            ));
+        }
+
         if !self
             .register_limiter
             .lock()
@@ -413,6 +378,13 @@ impl AuthManager {
         code_challenge_method: &str,
         resource_param: Option<&str>,
     ) -> std::result::Result<(PendingOAuthApproval, String, String), (u16, String)> {
+        if !self.config.read().expect("config poisoned").oauth_pairing_enabled {
+            return Err((
+                403,
+                "OAuth pairing requests are currently disabled in Workport Desktop".into(),
+            ));
+        }
+
         if !self
             .authorize_limiter
             .lock()
@@ -473,6 +445,7 @@ impl AuthManager {
 
         let now = Utc::now();
         let approval_id = Uuid::new_v4().to_string();
+        let pairing_code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32));
         let browser_cookie = random_hex(24);
         let csrf_token = random_hex(24);
 
@@ -482,6 +455,7 @@ impl AuthManager {
             client_name: client.client_name,
             redirect_uri: redirect_uri.to_string(),
             redirect_host,
+            pairing_code,
             requested_scopes,
             resource,
             created_at: now,
@@ -492,6 +466,7 @@ impl AuthManager {
             public: public.clone(),
             browser_cookie: browser_cookie.clone(),
             csrf_token: csrf_token.clone(),
+            failed_attempts: 0,
             state,
             code_challenge: code_challenge.to_string(),
             decision: ApprovalOutcome::Pending,
@@ -506,203 +481,181 @@ impl AuthManager {
             map.insert(approval_id, internal);
         }
 
+        if let Some(cb) = self.on_pending.read().expect("on_pending poisoned").as_ref() {
+            cb(public.clone());
+        }
+
         Ok((public, browser_cookie, csrf_token))
     }
 
-    /// Approve OAuth authorization directly from the browser confirmation page (supports scope narrowing).
+    pub fn list_pending_oauth_approvals(&self) -> Vec<PendingOAuthApproval> {
+        let now = Utc::now();
+        let mut map = self
+            .pending_approvals
+            .lock()
+            .expect("pending_approvals poisoned");
+        map.retain(|_, v| v.public.expires_at > now);
+        map.values()
+            .filter(|v| matches!(v.decision, ApprovalOutcome::Pending))
+            .map(|v| v.public.clone())
+            .collect()
+    }
+
+    /// Approve OAuth authorization from the browser page using the 6-digit pairing code displayed in Workport Desktop.
     pub fn approve_oauth_by_web(
         &self,
         approval_id: &str,
         cookie_value: &str,
         csrf_token: &str,
+        pairing_code_input: &str,
         granted_scopes: Option<Vec<String>>,
     ) -> std::result::Result<String, (u16, String)> {
-        let passphrase_required = {
-            let cfg = self.config.read().expect("config poisoned");
-            cfg.passphrase_channel_enabled && cfg.passphrase_hash.is_some()
+        let result = {
+            let mut map = self
+                .pending_approvals
+                .lock()
+                .expect("pending_approvals poisoned");
+            let entry = map
+                .get_mut(approval_id)
+                .ok_or_else(|| (404, "Authorization request not found or expired".to_string()))?;
+
+            let cookie_ok: bool = cookie_value
+                .as_bytes()
+                .ct_eq(entry.browser_cookie.as_bytes())
+                .into();
+            let csrf_ok: bool = csrf_token
+                .as_bytes()
+                .ct_eq(entry.csrf_token.as_bytes())
+                .into();
+            if !cookie_ok || !csrf_ok {
+                return Err((403, "Session or CSRF validation failed".into()));
+            }
+            if entry.public.expires_at <= Utc::now() {
+                map.remove(approval_id);
+                return Err((410, "Authorization request expired".into()));
+            }
+            if !matches!(entry.decision, ApprovalOutcome::Pending) {
+                return Err((409, "Authorization request already resolved".into()));
+            }
+
+            let trimmed = pairing_code_input.trim();
+            let code_matches: bool = trimmed
+                .as_bytes()
+                .ct_eq(entry.public.pairing_code.as_bytes())
+                .into();
+            if !code_matches {
+                entry.failed_attempts += 1;
+                if entry.failed_attempts >= Self::MAX_PAIRING_ATTEMPTS {
+                    entry.decision = ApprovalOutcome::Denied;
+                    Err((
+                        403,
+                        "Too many incorrect pairing code attempts; request invalidated. Please start again."
+                            .into(),
+                        true,
+                    ))
+                } else {
+                    let remaining = Self::MAX_PAIRING_ATTEMPTS - entry.failed_attempts;
+                    Err((
+                        401,
+                        format!(
+                            "Incorrect pairing code ({remaining} attempts remaining)"
+                        ),
+                        false,
+                    ))
+                }
+            } else {
+                let final_scopes =
+                    resolve_granted_scopes(&entry.public.requested_scopes, granted_scopes)?;
+                let redirect_url = self
+                    .issue_auth_code_for_entry(entry, final_scopes)
+                    .map_err(|e| (500, e))?;
+                entry.decision = ApprovalOutcome::Approved;
+                Ok(redirect_url)
+            }
         };
-        if passphrase_required {
-            return Err((
-                403,
-                "Master passphrase is required to confirm authorization".into(),
-            ));
-        }
 
-        let mut map = self
-            .pending_approvals
-            .lock()
-            .expect("pending_approvals poisoned");
-        let entry = map
-            .get_mut(approval_id)
-            .ok_or_else(|| (404, "Authorization request not found or expired".to_string()))?;
-
-        let cookie_ok: bool = cookie_value
-            .as_bytes()
-            .ct_eq(entry.browser_cookie.as_bytes())
-            .into();
-        let csrf_ok: bool = csrf_token
-            .as_bytes()
-            .ct_eq(entry.csrf_token.as_bytes())
-            .into();
-        if !cookie_ok || !csrf_ok {
-            return Err((403, "Session or CSRF validation failed".into()));
+        match result {
+            Ok(redirect_url) => {
+                self.notify_resolved(approval_id);
+                Ok(redirect_url)
+            }
+            Err((code, msg, resolved)) => {
+                if resolved {
+                    self.notify_resolved(approval_id);
+                }
+                Err((code, msg))
+            }
         }
-        if entry.public.expires_at <= Utc::now() {
-            map.remove(approval_id);
-            return Err((410, "Authorization request expired".into()));
-        }
-        if !matches!(entry.decision, ApprovalOutcome::Pending) {
-            return Err((409, "Authorization request already resolved".into()));
-        }
-
-        let final_scopes = resolve_granted_scopes(&entry.public.requested_scopes, granted_scopes)?;
-        let redirect_url = self
-            .issue_auth_code_for_entry(entry, final_scopes)
-            .map_err(|e| (500, e))?;
-        entry.decision = ApprovalOutcome::Approved;
-        Ok(redirect_url)
     }
 
-    /// Reject OAuth authorization directly from the browser confirmation page.
+    /// Reject OAuth authorization directly from the browser page.
     pub fn reject_oauth_by_web(
         &self,
         approval_id: &str,
         cookie_value: &str,
         csrf_token: &str,
     ) -> std::result::Result<String, (u16, String)> {
-        let mut map = self
-            .pending_approvals
-            .lock()
-            .expect("pending_approvals poisoned");
-        let entry = map
-            .get_mut(approval_id)
-            .ok_or_else(|| (404, "Authorization request not found or expired".to_string()))?;
+        let redirect_url = {
+            let mut map = self
+                .pending_approvals
+                .lock()
+                .expect("pending_approvals poisoned");
+            let entry = map
+                .get_mut(approval_id)
+                .ok_or_else(|| (404, "Authorization request not found or expired".to_string()))?;
 
-        let cookie_ok: bool = cookie_value
-            .as_bytes()
-            .ct_eq(entry.browser_cookie.as_bytes())
-            .into();
-        let csrf_ok: bool = csrf_token
-            .as_bytes()
-            .ct_eq(entry.csrf_token.as_bytes())
-            .into();
-        if !cookie_ok || !csrf_ok {
-            return Err((403, "Session or CSRF validation failed".into()));
-        }
-        if entry.public.expires_at <= Utc::now() {
-            map.remove(approval_id);
-            return Err((410, "Authorization request expired".into()));
-        }
-        if !matches!(entry.decision, ApprovalOutcome::Pending) {
-            return Err((409, "Authorization request already resolved".into()));
-        }
-
-        entry.decision = ApprovalOutcome::Denied;
-
-        let mut url = Url::parse(&entry.public.redirect_uri)
-            .map_err(|e| (500, format!("Failed to construct redirect URL: {e}")))?;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("error", "access_denied");
-            qp.append_pair("error_description", "User denied authorization");
-            if let Some(ref st) = entry.state {
-                qp.append_pair("state", st);
+            let cookie_ok: bool = cookie_value
+                .as_bytes()
+                .ct_eq(entry.browser_cookie.as_bytes())
+                .into();
+            let csrf_ok: bool = csrf_token
+                .as_bytes()
+                .ct_eq(entry.csrf_token.as_bytes())
+                .into();
+            if !cookie_ok || !csrf_ok {
+                return Err((403, "Session or CSRF validation failed".into()));
             }
-        }
-        Ok(url.to_string())
-    }
+            if entry.public.expires_at <= Utc::now() {
+                map.remove(approval_id);
+                return Err((410, "Authorization request expired".into()));
+            }
+            if !matches!(entry.decision, ApprovalOutcome::Pending) {
+                return Err((409, "Authorization request already resolved".into()));
+            }
 
-    /// Optional master passphrase verification on web confirmation (off by default, locks globally after 5 failures).
-    pub fn approve_oauth_by_passphrase(
-        &self,
-        approval_id: &str,
-        cookie_value: &str,
-        csrf_token: &str,
-        passphrase_input: &str,
-        granted_scopes: Option<Vec<String>>,
-    ) -> std::result::Result<String, (u16, String)> {
-        let (enabled, hash_opt) = {
-            let cfg = self.config.read().expect("config poisoned");
-            (cfg.passphrase_channel_enabled, cfg.passphrase_hash.clone())
+            entry.decision = ApprovalOutcome::Denied;
+
+            let mut url = Url::parse(&entry.public.redirect_uri)
+                .map_err(|e| (500, format!("Failed to construct redirect URL: {e}")))?;
+            {
+                let mut qp = url.query_pairs_mut();
+                qp.append_pair("error", "access_denied");
+                qp.append_pair("error_description", "User denied authorization");
+                if let Some(ref st) = entry.state {
+                    qp.append_pair("state", st);
+                }
+            }
+            url.to_string()
         };
-        if !enabled {
-            return Err((403, "Master passphrase protection is disabled".into()));
-        }
-        let Some(encoded_hash) = hash_opt else {
-            return Err((403, "Master passphrase is not configured".into()));
-        };
 
-        // Check global brute-force lock first
-        {
-            let guard = self.passphrase_guard.lock().expect("guard poisoned");
-            guard.check_allowed().map_err(|msg| (429, msg))?;
-        }
-
-        // Verify browser session cookie and CSRF token
-        let mut map = self
-            .pending_approvals
-            .lock()
-            .expect("pending_approvals poisoned");
-        let entry = map
-            .get_mut(approval_id)
-            .ok_or_else(|| (404, "Authorization request not found or expired".to_string()))?;
-
-        let cookie_ok: bool = cookie_value
-            .as_bytes()
-            .ct_eq(entry.browser_cookie.as_bytes())
-            .into();
-        let csrf_ok: bool = csrf_token
-            .as_bytes()
-            .ct_eq(entry.csrf_token.as_bytes())
-            .into();
-        if !cookie_ok || !csrf_ok {
-            return Err((403, "Session or CSRF validation failed".into()));
-        }
-        if entry.public.expires_at <= Utc::now() {
-            return Err((410, "Authorization request expired".into()));
-        }
-        if !matches!(entry.decision, ApprovalOutcome::Pending) {
-            return Err((409, "Authorization request already resolved".into()));
-        }
-
-        // Verify Argon2id master passphrase
-        if !passphrase::verify_passphrase(passphrase_input, &encoded_hash) {
-            let mut guard = self.passphrase_guard.lock().expect("guard poisoned");
-            guard.record_failure();
-            let remaining = PassphraseGuard::MAX_ATTEMPTS.saturating_sub(guard.failed_attempts);
-            let msg = if guard.locked {
-                "Locked after 5 failed passphrase attempts; unlock in Workport Desktop".to_string()
-            } else {
-                format!("Incorrect passphrase ({remaining} attempts remaining)")
-            };
-            return Err((401, msg));
-        }
-
-        // Passphrase valid: reset failure counter and issue authorization code
-        {
-            let mut guard = self.passphrase_guard.lock().expect("guard poisoned");
-            guard.reset();
-        }
-        let final_scopes = resolve_granted_scopes(&entry.public.requested_scopes, granted_scopes)?;
-        let redirect_url = self
-            .issue_auth_code_for_entry(entry, final_scopes)
-            .map_err(|e| (500, e))?;
-        entry.decision = ApprovalOutcome::Approved;
+        self.notify_resolved(approval_id);
         Ok(redirect_url)
     }
 
-    pub fn passphrase_guard_status(&self) -> PassphraseGuardStatus {
-        self.passphrase_guard
-            .lock()
-            .expect("guard poisoned")
-            .status()
-    }
-
-    pub fn unlock_passphrase_guard(&self) {
-        self.passphrase_guard
-            .lock()
-            .expect("guard poisoned")
-            .reset();
+    /// Reject / cancel a pending OAuth authorization from Workport Desktop.
+    pub fn reject_oauth_by_desktop(&self, approval_id: &str) -> std::result::Result<(), String> {
+        {
+            let mut map = self
+                .pending_approvals
+                .lock()
+                .expect("pending_approvals poisoned");
+            let entry = map
+                .get_mut(approval_id)
+                .ok_or_else(|| "Authorization request not found or expired".to_string())?;
+            entry.decision = ApprovalOutcome::Denied;
+        }
+        self.notify_resolved(approval_id);
+        Ok(())
     }
 
     fn issue_auth_code_for_entry(

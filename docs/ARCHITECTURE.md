@@ -103,12 +103,12 @@ Both Bearer Tokens and OAuth Tokens enforce:
 #### C. OAuth 2.1 (MCP Authorization 2025-06-18)
 - Unauthenticated `/mcp` returns `401 Unauthorized` with `WWW-Authenticate: Bearer resource_metadata="<public_base_url>/.well-known/oauth-protected-resource"`.
 - `GET /.well-known/oauth-protected-resource` (`resource = "<public_base_url>/mcp"`) and `GET /.well-known/oauth-authorization-server` (`scopes_supported`).
-- `POST /oauth/register` (RFC 7591 DCR): allows only `https://` `redirect_uris` (except `http://localhost` / `http://127.0.0.1`), rate-limited, auto-pruning idle/unauthorized clients.
-- `GET /oauth/authorize` & `POST /oauth/authorize/approve` / `POST /oauth/authorize/deny`: exact `redirect_uri` match, minimal default scope (`tools:read`) with in-browser scope narrowing, single-use authorization codes (60s TTL) bound to `client_id`, `redirect_uri`, `code_challenge`, and `resource`.
+- `POST /oauth/register` (RFC 7591 DCR): allows only `https://` `redirect_uris` (except `http://localhost` / `http://127.0.0.1`), rate-limited, auto-pruning idle/unauthorized clients; rejected with `403` when new pairing requests are paused.
+- `GET /oauth/authorize` & `POST /oauth/authorize/approve` / `POST /oauth/authorize/deny`: exact `redirect_uri` match, minimal default scope (`tools:read`) with in-browser scope narrowing, single-use authorization codes (60s TTL) bound to `client_id`, `redirect_uri`, `code_challenge`, and `resource`; rejected with `403` when new pairing requests are paused.
 - `POST /oauth/token`: `authorization_code` + PKCE `S256` + RFC 8707 `resource` (`aud` check) + `refresh_token` rotation.
 - **Anti-phishing, anti-clickjacking & anti-bruteforce**:
-  1. **Direct Web Confirmation with Session & CSRF Guard**: `/oauth/authorize` issues a browser-bound `HttpOnly` session cookie + CSRF token (`X-Frame-Options: DENY`, `CSP: frame-ancestors 'none'`), displays the `redirect_uri` and requested scopes, and lets the user approve or deny directly in the browser.
-  2. **Optional Master Passphrase Protection (off by default)**: Requires >= 10 characters (Argon2id hashed) on the web confirmation page, enforces global failure counting, exponential backoff, and global lockout after 5 consecutive failures (manual desktop unlock required).
+  1. **Desktop-Displayed Pairing Code + Browser Confirmation**: `/oauth/authorize` triggers a local Workport Desktop popup displaying a 6-digit pairing code (never sent to the browser page). The user enters that code in the browser (`X-Frame-Options: DENY`, `CSP: frame-ancestors 'none'`, `HttpOnly` cookie + CSRF token) to approve; 5 wrong attempts invalidate the request immediately.
+  2. **Pairing Switch (on by default)**: Users can pause accepting new OAuth pairing requests from Workport Desktop at any time while keeping existing paired clients active.
   3. **Global Rate Limiting** on `/oauth/register` and `/oauth/authorize`.
 
 ---

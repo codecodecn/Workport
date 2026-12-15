@@ -11,6 +11,7 @@ import type {
   MemoryDocument,
   MemoryMeta,
   OAuthClientRecord,
+  PendingOAuthApproval,
   PendingToolApproval,
   ProcessLogsResult,
   RulesConfig,
@@ -31,8 +32,7 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
     default_working_dir: null,
     security_mode: 'rule_based',
     kill_switch_active: false,
-    passphrase_channel_enabled: false,
-    passphrase_hash: null,
+    oauth_pairing_enabled: true,
     approval_timeout_secs: 60,
     max_background_processes: 10,
   },
@@ -40,11 +40,7 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   data_dir: '~/.workport',
   mcp_running: false,
   integrity_warning: null,
-  passphrase_guard: {
-    failed_attempts: 0,
-    locked: false,
-    next_retry_at: null,
-  },
+  pending_oauth_count: 0,
   pending_tool_count: 0,
   running_process_count: 0,
 }
@@ -62,6 +58,7 @@ export function useWorkport() {
   const rulesConfig = ref<RulesConfig>(structuredClone(FALLBACK_RULES))
   const bearerTokens = ref<BearerTokenRecord[]>([])
   const oauthClients = ref<OAuthClientRecord[]>([])
+  const pendingOAuthApprovals = ref<PendingOAuthApproval[]>([])
   const pendingToolApprovals = ref<PendingToolApproval[]>([])
   const bgProcesses = ref<BackgroundProcessInfo[]>([])
   const memories = ref<MemoryMeta[]>([])
@@ -71,6 +68,8 @@ export function useWorkport() {
   const inTauri = isTauriRuntime()
 
   let unlistenState: UnlistenFn | null = null
+  let unlistenOAuth: UnlistenFn | null = null
+  let unlistenOAuthResolved: UnlistenFn | null = null
   let unlistenTool: UnlistenFn | null = null
 
   async function refreshAll() {
@@ -79,11 +78,12 @@ export function useWorkport() {
       return
     }
     try {
-      const [snap, rules, tokens, clients, pTools, procs, mems, logs] = await Promise.all([
+      const [snap, rules, tokens, clients, pOAuth, pTools, procs, mems, logs] = await Promise.all([
         invoke<AppSnapshot>('get_app_snapshot'),
         invoke<RulesConfig>('get_rules_config'),
         invoke<BearerTokenRecord[]>('list_bearer_tokens'),
         invoke<OAuthClientRecord[]>('list_oauth_clients'),
+        invoke<PendingOAuthApproval[]>('list_pending_oauth_approvals'),
         invoke<PendingToolApproval[]>('list_pending_tool_approvals'),
         invoke<BackgroundProcessInfo[]>('list_bg_processes'),
         invoke<MemoryMeta[]>('list_memories'),
@@ -93,6 +93,7 @@ export function useWorkport() {
       rulesConfig.value = rules
       bearerTokens.value = tokens
       oauthClients.value = clients
+      pendingOAuthApprovals.value = pOAuth
       pendingToolApprovals.value = pTools
       bgProcesses.value = procs
       memories.value = mems
@@ -235,6 +236,31 @@ export function useWorkport() {
     }
   }
 
+  async function rejectOAuth(approvalId: string) {
+    if (!inTauri) return
+    try {
+      snapshot.value = await invoke<AppSnapshot>('reject_oauth_request', { approvalId })
+      pendingOAuthApprovals.value = await invoke<PendingOAuthApproval[]>(
+        'list_pending_oauth_approvals',
+      )
+    } catch (err) {
+      errorMessage.value = String(err)
+    }
+  }
+
+  async function setOAuthPairingEnabled(enabled: boolean) {
+    if (!inTauri) {
+      snapshot.value.config.oauth_pairing_enabled = enabled
+      return
+    }
+    try {
+      snapshot.value = await invoke<AppSnapshot>('update_oauth_pairing_enabled', { enabled })
+      errorMessage.value = null
+    } catch (err) {
+      errorMessage.value = String(err)
+    }
+  }
+
   async function resolveToolApproval(approvalId: string, decision: ApprovalDecision) {
     if (!inTauri) return
     try {
@@ -334,34 +360,26 @@ export function useWorkport() {
     }
   }
 
-  async function savePassphraseSettings(enabled: boolean, newPassphrase: string | null) {
-    if (!inTauri) return
-    try {
-      snapshot.value = await invoke<AppSnapshot>('update_passphrase_settings', {
-        enabled,
-        newPassphrase,
-      })
-      errorMessage.value = null
-    } catch (err) {
-      errorMessage.value = String(err)
-    }
-  }
-
-  async function unlockPassphrase() {
-    if (!inTauri) return
-    try {
-      snapshot.value = await invoke<AppSnapshot>('unlock_passphrase')
-      errorMessage.value = null
-    } catch (err) {
-      errorMessage.value = String(err)
-    }
-  }
-
   onMounted(async () => {
     await refreshAll()
     if (inTauri) {
       unlistenState = await listen<AppSnapshot>('workport://state-changed', (event) => {
         snapshot.value = event.payload
+      })
+      unlistenOAuth = await listen<PendingOAuthApproval>('workport://oauth-pending', (event) => {
+        if (!pendingOAuthApprovals.value.some((p) => p.approval_id === event.payload.approval_id)) {
+          pendingOAuthApprovals.value = [event.payload, ...pendingOAuthApprovals.value]
+        }
+      })
+      unlistenOAuthResolved = await listen<string>('workport://oauth-resolved', async (event) => {
+        pendingOAuthApprovals.value = pendingOAuthApprovals.value.filter(
+          (p) => p.approval_id !== event.payload,
+        )
+        try {
+          oauthClients.value = await invoke<OAuthClientRecord[]>('list_oauth_clients')
+        } catch {
+          // ignore refresh errors
+        }
       })
       unlistenTool = await listen<PendingToolApproval>(
         'workport://tool-approval-pending',
@@ -378,6 +396,8 @@ export function useWorkport() {
 
   onUnmounted(() => {
     if (unlistenState) unlistenState()
+    if (unlistenOAuth) unlistenOAuth()
+    if (unlistenOAuthResolved) unlistenOAuthResolved()
     if (unlistenTool) unlistenTool()
   })
 
@@ -386,6 +406,7 @@ export function useWorkport() {
     rulesConfig,
     bearerTokens,
     oauthClients,
+    pendingOAuthApprovals,
     pendingToolApprovals,
     bgProcesses,
     memories,
@@ -403,6 +424,8 @@ export function useWorkport() {
     createToken,
     revokeToken,
     revokeOAuthClient,
+    rejectOAuth,
+    setOAuthPairingEnabled,
     resolveToolApproval,
     refreshProcesses,
     readProcessLogs,
@@ -412,7 +435,5 @@ export function useWorkport() {
     readMemoryDoc,
     saveMemoryDoc,
     deleteMemoryDoc,
-    savePassphraseSettings,
-    unlockPassphrase,
   }
 }

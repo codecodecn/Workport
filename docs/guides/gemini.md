@@ -43,7 +43,7 @@ This is the most direct and fully compliant way to use your **Gemini app** quota
 
 3. On the **Workport MCP Authorization** page:
    - Confirm the redirect host is `oauth-redirect.googleusercontent.com`.
-   - Select the permissions you want to grant (and enter your master passphrase if enabled), then click **Approve**.
+   - Select the permissions you want to grant, enter the 6-digit verification code shown in the **Workport** desktop popup, and click **Approve**.
 
    ![Approve Workport MCP permissions](images/gemini/03-oauth-approve.png)
 

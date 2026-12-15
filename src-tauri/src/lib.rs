@@ -12,9 +12,9 @@ use workport_core::{
     AppConfig, ApprovalDecision, AuditLogEntry, AuthManager, BackgroundProcessInfo,
     BearerTokenRecord, CreatedBearerToken, Database, FileSecretProvider, InMemorySecretProvider,
     KeyringSecretProvider, McpServerHandle, MemoryDocument, MemoryMeta, OAuthClientRecord,
-    PassphraseGuardStatus, PendingToolApproval, ProcessLogsResult,
-    ProcessManager, RulesConfig, SecretProvider, SecurityMode, ToolApprovalQueue, WorkportPaths,
-    WorkportStorage, memory, passphrase, start_http_server,
+    PendingOAuthApproval, PendingToolApproval, ProcessLogsResult, ProcessManager, RulesConfig,
+    SecretProvider, SecurityMode, ToolApprovalQueue, WorkportPaths, WorkportStorage, memory,
+    start_http_server,
 };
 
 /// Shared desktop application state (in-memory source of truth; no disk hot-reloading).
@@ -38,7 +38,7 @@ pub struct AppSnapshot {
     pub data_dir: String,
     pub mcp_running: bool,
     pub integrity_warning: Option<String>,
-    pub passphrase_guard: PassphraseGuardStatus,
+    pub pending_oauth_count: usize,
     pub pending_tool_count: usize,
     pub running_process_count: usize,
 }
@@ -150,7 +150,7 @@ impl DesktopState {
             data_dir: self.storage.paths().root.display().to_string(),
             mcp_running,
             integrity_warning,
-            passphrase_guard: self.auth.passphrase_guard_status(),
+            pending_oauth_count: self.auth.list_pending_oauth_approvals().len(),
             pending_tool_count: self.approval_queue.list_pending().len(),
             running_process_count,
         }
@@ -310,30 +310,14 @@ fn update_network_settings(
 }
 
 #[tauri::command]
-fn update_passphrase_settings(
+fn update_oauth_pairing_enabled(
     app: AppHandle,
     state: State<'_, DesktopState>,
     enabled: bool,
-    new_passphrase: Option<String>,
 ) -> Result<AppSnapshot, String> {
-    let new_hash = match new_passphrase
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(passphrase::hash_passphrase(raw).map_err(|e| e.to_string())?),
-        None => None,
-    };
-
     let updated = {
         let mut cfg = state.config.write().map_err(|e| e.to_string())?;
-        if let Some(h) = new_hash {
-            cfg.passphrase_hash = Some(h);
-        }
-        if enabled && cfg.passphrase_hash.is_none() {
-            return Err("Set a master passphrase of at least 10 characters before enabling the fallback channel".into());
-        }
-        cfg.passphrase_channel_enabled = enabled;
+        cfg.oauth_pairing_enabled = enabled;
         cfg.clone()
     };
     state
@@ -343,14 +327,6 @@ fn update_passphrase_settings(
     let snap = state.snapshot();
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
-}
-
-#[tauri::command]
-fn unlock_passphrase(app: AppHandle, state: State<'_, DesktopState>) -> AppSnapshot {
-    state.auth.unlock_passphrase_guard();
-    let snap = state.snapshot();
-    let _ = app.emit("workport://state-changed", &snap);
-    snap
 }
 
 #[tauri::command]
@@ -410,6 +386,23 @@ fn revoke_oauth_client(state: State<'_, DesktopState>, client_id: String) -> Res
         .auth
         .revoke_oauth_client(&client_id)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_pending_oauth_approvals(state: State<'_, DesktopState>) -> Vec<PendingOAuthApproval> {
+    state.auth.list_pending_oauth_approvals()
+}
+
+#[tauri::command]
+fn reject_oauth_request(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    approval_id: String,
+) -> Result<AppSnapshot, String> {
+    state.auth.reject_oauth_by_desktop(&approval_id)?;
+    let snap = state.snapshot();
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -615,6 +608,23 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
             if let Some(st) = app.try_state::<DesktopState>() {
+                let h1 = app_handle.clone();
+                st.auth.set_on_pending_callback(Arc::new(move |pending| {
+                    show_main_window(&h1);
+                    let _ = h1.emit("workport://oauth-pending", &pending);
+                    if let Some(state_ref) = h1.try_state::<DesktopState>() {
+                        let _ = h1.emit("workport://state-changed", &state_ref.snapshot());
+                    }
+                }));
+
+                let h_resolved = app_handle.clone();
+                st.auth.set_on_resolved_callback(Arc::new(move |approval_id| {
+                    let _ = h_resolved.emit("workport://oauth-resolved", &approval_id);
+                    if let Some(state_ref) = h_resolved.try_state::<DesktopState>() {
+                        let _ = h_resolved.emit("workport://state-changed", &state_ref.snapshot());
+                    }
+                }));
+
                 let h2 = app_handle.clone();
                 st.approval_queue
                     .set_on_pending_callback(Arc::new(move |pending| {
@@ -641,8 +651,7 @@ pub fn run() {
             toggle_kill_switch,
             update_allowed_paths,
             update_network_settings,
-            update_passphrase_settings,
-            unlock_passphrase,
+            update_oauth_pairing_enabled,
             get_rules_config,
             save_rules_config,
             create_bearer_token,
@@ -650,6 +659,8 @@ pub fn run() {
             revoke_bearer_token,
             list_oauth_clients,
             revoke_oauth_client,
+            list_pending_oauth_approvals,
+            reject_oauth_request,
             list_pending_tool_approvals,
             resolve_tool_approval,
             list_bg_processes,

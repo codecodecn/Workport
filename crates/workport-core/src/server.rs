@@ -127,10 +127,6 @@ pub fn build_router(
             "/oauth/authorize/deny",
             post(oauth_authorize_deny_handler),
         )
-        .route(
-            "/oauth/authorize/passphrase",
-            post(oauth_authorize_passphrase_handler),
-        )
         .route("/oauth/token", post(oauth_token_handler))
         .route(
             "/mcp",
@@ -391,12 +387,6 @@ async fn oauth_authorize_handler(
         }
     };
 
-    let passphrase_enabled = state
-        .config
-        .read()
-        .map(|c| c.passphrase_channel_enabled && c.passphrase_hash.is_some())
-        .unwrap_or(false);
-
     let base_path = Url::parse(&state.auth.effective_base_url())
         .ok()
         .map(|u| u.path().trim_end_matches('/').to_string())
@@ -411,7 +401,6 @@ async fn oauth_authorize_handler(
         &pending.redirect_uri,
         &pending.requested_scopes,
         &csrf_token,
-        passphrase_enabled,
     );
 
     let mut resp = Html(html).into_response();
@@ -441,6 +430,7 @@ async fn oauth_authorize_handler(
 struct WebApproveSubmit {
     approval_id: String,
     csrf_token: String,
+    pairing_code: String,
     granted_scopes: Option<Vec<String>>,
 }
 
@@ -460,6 +450,7 @@ async fn oauth_authorize_approve_handler(
         &body.approval_id,
         &cookie_val,
         &body.csrf_token,
+        &body.pairing_code,
         body.granted_scopes,
     ) {
         Ok(redirect_url) => Json(json!({ "status": "approved", "redirect_url": redirect_url }))
@@ -495,43 +486,6 @@ async fn oauth_authorize_deny_handler(
         .reject_oauth_by_web(&body.approval_id, &cookie_val, &body.csrf_token)
     {
         Ok(redirect_url) => Json(json!({ "status": "denied", "redirect_url": redirect_url }))
-            .into_response(),
-        Err((code, msg)) => (
-            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
-            Json(json!({ "error": msg })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct PassphraseSubmit {
-    approval_id: String,
-    csrf_token: String,
-    passphrase: String,
-    granted_scopes: Option<Vec<String>>,
-}
-
-async fn oauth_authorize_passphrase_handler(
-    State(state): State<HttpServerState>,
-    headers: HeaderMap,
-    Json(body): Json<PassphraseSubmit>,
-) -> Response {
-    let Some(cookie_val) = extract_cookie(&headers, OAUTH_COOKIE_NAME) else {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "Missing browser authorization session cookie" })),
-        )
-            .into_response();
-    };
-    match state.auth.approve_oauth_by_passphrase(
-        &body.approval_id,
-        &cookie_val,
-        &body.csrf_token,
-        &body.passphrase,
-        body.granted_scopes,
-    ) {
-        Ok(redirect_url) => Json(json!({ "status": "approved", "redirect_url": redirect_url }))
             .into_response(),
         Err((code, msg)) => (
             StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
@@ -866,7 +820,6 @@ fn render_authorize_html(
     redirect_uri: &str,
     scopes: &[String],
     csrf_token: &str,
-    passphrase_enabled: bool,
 ) -> String {
     let esc_base_path = html_escape(base_path);
     let esc_client = html_escape(client_name);
@@ -891,18 +844,6 @@ fn render_authorize_html(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let passphrase_input_html = if passphrase_enabled {
-        r#"
-      <div style="margin-top:16px;">
-        <label for="passphrase-input" style="display:block;font-size:12px;color:#94a3b8;margin-bottom:6px;">Master Passphrase</label>
-        <input id="passphrase-input" type="password" placeholder="Enter Workport master passphrase" autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:9px 12px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:13px;" />
-      </div>"#
-    } else {
-        ""
-    };
-
-    let passphrase_flag = if passphrase_enabled { "true" } else { "false" };
-
     format!(
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -921,7 +862,10 @@ fn render_authorize_html(
       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
         {scopes_html}
       </div>
-      {passphrase_input_html}
+      <div style="margin-top:16px;">
+        <label for="pairing-code-input" style="display:block;font-size:12px;color:#94a3b8;margin-bottom:6px;">6-Digit Pairing Code (shown in Workport Desktop)</label>
+        <input id="pairing-code-input" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:20px;font-weight:600;letter-spacing:0.4em;text-align:center;font-family:ui-monospace,SFMono-Regular,monospace;" />
+      </div>
       <div id="status-text" style="margin-top:12px;font-size:12px;color:#94a3b8;min-height:18px;"></div>
       <div style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end;">
         <button id="deny-btn" type="button" style="padding:9px 16px;border-radius:8px;border:1px solid #334155;background:transparent;color:#cbd5e1;font-size:13px;font-weight:500;cursor:pointer;">Deny</button>
@@ -933,8 +877,8 @@ fn render_authorize_html(
     const basePath = "{esc_base_path}";
     const approvalId = "{esc_id}";
     const csrfToken = "{esc_csrf}";
-    const passphraseRequired = {passphrase_flag};
     const form = document.getElementById('authorize-form');
+    const codeInput = document.getElementById('pairing-code-input');
     const approveBtn = document.getElementById('approve-btn');
     const denyBtn = document.getElementById('deny-btn');
     const statusEl = document.getElementById('status-text');
@@ -962,25 +906,24 @@ fn render_authorize_html(
         setStatus('Please select at least one permission scope.', true);
         return;
       }}
-      let endpoint = basePath + '/oauth/authorize/approve';
-      const payload = {{ approval_id: approvalId, csrf_token: csrfToken, granted_scopes: scopes }};
-      if (passphraseRequired) {{
-        const pwdEl = document.getElementById('passphrase-input');
-        const pwd = pwdEl ? pwdEl.value : '';
-        if (!pwd) {{
-          setStatus('Please enter your master passphrase.', true);
-          return;
-        }}
-        endpoint = basePath + '/oauth/authorize/passphrase';
-        payload.passphrase = pwd;
+      const pairingCode = (codeInput.value || '').trim();
+      if (!/^\d{{6}}$/.test(pairingCode)) {{
+        setStatus('Please enter the 6-digit pairing code shown in Workport Desktop.', true);
+        codeInput.focus();
+        return;
       }}
       setBusy(true);
       setStatus('Authorizing...', false);
       try {{
-        const res = await fetch(endpoint, {{
+        const res = await fetch(basePath + '/oauth/authorize/approve', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify(payload)
+          body: JSON.stringify({{
+            approval_id: approvalId,
+            csrf_token: csrfToken,
+            pairing_code: pairingCode,
+            granted_scopes: scopes
+          }})
         }});
         const data = await res.json();
         if (res.ok && data.redirect_url) {{

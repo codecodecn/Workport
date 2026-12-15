@@ -10,6 +10,7 @@ import {
   type CreatedBearerToken,
 } from './types/workport'
 import { buildSkillMarkdown } from './utils/clientPromptTemplates'
+import OAuthApprovalModal from './components/OAuthApprovalModal.vue'
 import ToolApprovalModal from './components/ToolApprovalModal.vue'
 import AutoModeConfirmModal from './components/AutoModeConfirmModal.vue'
 import RulesEditorCard from './components/RulesEditorCard.vue'
@@ -35,6 +36,7 @@ const {
   rulesConfig,
   bearerTokens,
   oauthClients,
+  pendingOAuthApprovals,
   pendingToolApprovals,
   bgProcesses,
   memories,
@@ -52,6 +54,8 @@ const {
   createToken,
   revokeToken,
   revokeOAuthClient,
+  rejectOAuth,
+  setOAuthPairingEnabled,
   resolveToolApproval,
   refreshProcesses,
   readProcessLogs,
@@ -61,8 +65,6 @@ const {
   readMemoryDoc,
   saveMemoryDoc,
   deleteMemoryDoc,
-  savePassphraseSettings,
-  unlockPassphrase,
 } = useWorkport()
 
 // Network settings form
@@ -79,9 +81,8 @@ const newTokenName = ref('')
 const newTokenScopes = ref<string[]>(['tools:read', 'memory:read'])
 const justCreatedToken = ref<CreatedBearerToken | null>(null)
 
-// Master passphrase settings form
-const passphraseEnabledInput = ref(snapshot.value.config.passphrase_channel_enabled)
-const newPassphraseInput = ref('')
+// OAuth pairing switch
+const oauthPairingEnabledInput = ref(snapshot.value.config.oauth_pairing_enabled)
 
 // Audit log filters
 const auditToolFilter = ref('')
@@ -98,7 +99,7 @@ watch(
     listenPortInput.value = cfg.listen_port
     publicBaseUrlInput.value = cfg.public_base_url ?? ''
     trustForwardedHostInput.value = cfg.trust_forwarded_host
-    passphraseEnabledInput.value = cfg.passphrase_channel_enabled
+    oauthPairingEnabledInput.value = cfg.oauth_pairing_enabled
   },
   { deep: true },
 )
@@ -141,9 +142,14 @@ const hasBroadPathWarning = computed(() =>
   snapshot.value.config.allowed_paths.some((p) => isBroadPath(p)),
 )
 
-const totalPendingCount = computed(() => pendingToolApprovals.value.length)
+const totalPendingCount = computed(
+  () => pendingOAuthApprovals.value.length + pendingToolApprovals.value.length,
+)
 
-const activeToolApproval = computed(() => pendingToolApprovals.value[0] ?? null)
+const activeOAuthApproval = computed(() => pendingOAuthApprovals.value[0] ?? null)
+const activeToolApproval = computed(() =>
+  activeOAuthApproval.value ? null : (pendingToolApprovals.value[0] ?? null),
+)
 
 const runningProcessCount = computed(() =>
   bgProcesses.value.length > 0
@@ -509,39 +515,21 @@ async function handleRemovePath(target: string) {
   }
 }
 
-async function handleTogglePassphraseChannel() {
-  await savePassphraseSettings(passphraseEnabledInput.value, null)
+async function handleToggleOAuthPairing() {
+  await setOAuthPairingEnabled(oauthPairingEnabledInput.value)
   if (!errorMessage.value) {
     showToast(
-      passphraseEnabledInput.value
-        ? 'Passphrase fallback enabled'
-        : 'Passphrase fallback disabled',
+      oauthPairingEnabledInput.value
+        ? 'Accepting new OAuth pairing requests'
+        : 'New OAuth pairing requests paused',
       'info',
     )
   }
 }
 
-async function handleSavePassphrase() {
-  const pwd = newPassphraseInput.value.trim()
-  if (pwd && pwd.length < 10) {
-    showToast('Passphrase must be at least 10 characters', 'error')
-    return
-  }
-  await savePassphraseSettings(passphraseEnabledInput.value, pwd || null)
-  newPassphraseInput.value = ''
-  if (!errorMessage.value) {
-    showToast(
-      pwd ? 'Passphrase updated' : 'Passphrase settings saved',
-      'success',
-    )
-  }
-}
-
-async function handleUnlockPassphrase() {
-  await unlockPassphrase()
-  if (!errorMessage.value) {
-    showToast('Passphrase fallback unlocked', 'success')
-  }
+async function handleRejectOAuth(approvalId: string) {
+  await rejectOAuth(approvalId)
+  showToast('OAuth pairing request rejected', 'warning')
 }
 
 async function handleRefreshAuditLogs() {
@@ -1432,14 +1420,41 @@ function toastStyleClass(type: string): string {
 
           <!-- Section 1.3: Authorized OAuth 2.1 Clients -->
           <div class="card-surface rounded-2xl p-5 space-y-4">
-            <div class="border-b border-zinc-100 pb-3">
-              <h2 class="text-sm font-semibold text-zinc-900 flex items-center gap-2">
-                <span class="w-1.5 h-4 rounded-full bg-zinc-900" />
-                OAuth 2.1 Clients
-              </h2>
-              <p class="text-xs text-zinc-500 mt-0.5">
-                Remote clients authorized via browser OAuth confirmation.
-              </p>
+            <div
+              class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 pb-3"
+            >
+              <div>
+                <h2 class="text-sm font-semibold text-zinc-900 flex items-center gap-2">
+                  <span class="w-1.5 h-4 rounded-full bg-zinc-900" />
+                  OAuth 2.1 Clients
+                </h2>
+                <p class="text-xs text-zinc-500 mt-0.5">
+                  Remote clients authorized via 6-digit desktop pairing code.
+                </p>
+              </div>
+              <label class="inline-flex items-center gap-2.5 cursor-pointer select-none">
+                <span
+                  class="text-xs"
+                  :class="
+                    oauthPairingEnabledInput ? 'text-emerald-700 font-semibold' : 'text-zinc-500'
+                  "
+                >
+                  {{ oauthPairingEnabledInput ? 'Accepting Pairing' : 'Pairing Paused' }}
+                </span>
+                <input
+                  v-model="oauthPairingEnabledInput"
+                  type="checkbox"
+                  class="w-4 h-4 rounded border-zinc-300 accent-zinc-900"
+                  @change="handleToggleOAuthPairing"
+                />
+              </label>
+            </div>
+
+            <div
+              v-if="!oauthPairingEnabledInput"
+              class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs"
+            >
+              New OAuth pairing requests are currently rejected. Existing paired clients continue to work normally.
             </div>
 
             <div
@@ -1479,94 +1494,6 @@ function toastStyleClass(type: string): string {
                   @click="handleRevokeOAuthClient(c.client_id, c.client_name)"
                 >
                   Revoke
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- OAuth Master Password Fallback Channel -->
-          <div class="card-surface rounded-2xl p-5 space-y-4">
-            <div
-              class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 pb-3"
-            >
-              <div>
-                <h2 class="text-sm font-semibold text-zinc-900 flex items-center gap-2">
-                  <span class="w-1.5 h-4 rounded-full bg-zinc-900" />
-                  Browser OAuth Passphrase
-                </h2>
-                <p class="text-xs text-zinc-500 mt-0.5">
-                  Optional: require a master passphrase when confirming OAuth in the browser.
-                </p>
-              </div>
-              <label class="inline-flex items-center gap-2.5 cursor-pointer select-none">
-                <span
-                  class="text-xs"
-                  :class="
-                    passphraseEnabledInput ? 'text-emerald-700 font-semibold' : 'text-zinc-500'
-                  "
-                >
-                  {{ passphraseEnabledInput ? 'Enabled' : 'Disabled' }}
-                </span>
-                <input
-                  v-model="passphraseEnabledInput"
-                  type="checkbox"
-                  class="w-4 h-4 rounded border-zinc-300 accent-zinc-900"
-                  @change="handleTogglePassphraseChannel"
-                />
-              </label>
-            </div>
-
-            <!-- Brute-force Lockout Alert -->
-            <div
-              v-if="snapshot.passphrase_guard.locked"
-              class="p-3.5 rounded-xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-3"
-            >
-              <div class="flex items-center gap-2.5 text-red-900 text-xs">
-                <svg
-                  class="w-4 h-4 text-red-600 shrink-0"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
-                  />
-                </svg>
-                <span>
-                  <strong>Locked:</strong> Passphrase fallback disabled after 5 failed attempts.
-                </span>
-              </div>
-              <button
-                type="button"
-                class="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-medium transition cursor-pointer"
-                @click="handleUnlockPassphrase"
-              >
-                Unlock
-              </button>
-            </div>
-
-            <div class="flex flex-col sm:flex-row items-start sm:items-end gap-3">
-              <div class="flex-1 w-full space-y-1.5">
-                <label class="text-xs font-medium text-zinc-700">
-                  Master Passphrase (10+ characters)
-                </label>
-                <input
-                  v-model="newPassphraseInput"
-                  type="password"
-                  placeholder="Enter at least 10 characters"
-                  class="w-full px-3 py-2 rounded-xl bg-paper-50 border border-zinc-200 focus:border-zinc-900 focus:bg-white focus:outline-none text-xs font-mono text-zinc-900"
-                />
-              </div>
-              <div class="flex items-center gap-2">
-                <button
-                  type="button"
-                  class="px-4 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium transition cursor-pointer"
-                  @click="handleSavePassphrase"
-                >
-                  Save
                 </button>
               </div>
             </div>
@@ -1905,9 +1832,17 @@ function toastStyleClass(type: string): string {
       </section>
     </div>
 
+    <!-- Global OAuth Pairing Verification Modal (Highest Priority) -->
+    <OAuthApprovalModal
+      v-if="activeOAuthApproval"
+      :approval="activeOAuthApproval"
+      :queue-total="totalPendingCount"
+      @reject="handleRejectOAuth"
+    />
+
     <!-- Global Live Tool Approval Modal -->
     <ToolApprovalModal
-      v-if="activeToolApproval"
+      v-else-if="activeToolApproval"
       :approval="activeToolApproval"
       :queue-total="totalPendingCount"
       @resolve="handleResolveTool"
@@ -1927,7 +1862,7 @@ function toastStyleClass(type: string): string {
         role="dialog"
         aria-modal="true"
         aria-labelledby="create-token-modal-title"
-        class="fixed inset-0 z-50 bg-zinc-900/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+        class="fixed inset-0 z-50 bg-paper-50/75 backdrop-blur-md flex items-center justify-center p-4"
         @click.self="showCreateTokenForm = false"
       >
         <div class="w-full max-w-lg bg-white border border-zinc-200 rounded-2xl shadow-2xl p-6 space-y-5">
@@ -2003,7 +1938,7 @@ function toastStyleClass(type: string): string {
         role="dialog"
         aria-modal="true"
         aria-labelledby="add-path-modal-title"
-        class="fixed inset-0 z-50 bg-zinc-900/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+        class="fixed inset-0 z-50 bg-paper-50/75 backdrop-blur-md flex items-center justify-center p-4"
         @click.self="showAddPathModal = false"
       >
         <div class="w-full max-w-md bg-white border border-zinc-200 rounded-2xl shadow-2xl p-6 space-y-5">

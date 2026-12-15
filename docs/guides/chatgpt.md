@@ -47,7 +47,7 @@ Connect **ChatGPT** to your **Workport** instance via ChatGPT's custom MCP serve
 
 4. On the **Workport MCP Authorization** page:
    - Confirm the redirect host is `chatgpt.com`.
-   - Select the permissions you want to grant (and enter your master passphrase if enabled), then click **Approve**.
+   - Select the permissions you want to grant, enter the 6-digit verification code shown in the **Workport** desktop popup, and click **Approve**.
 
    ![Approve Workport MCP permissions for ChatGPT](images/chatgpt/04-oauth-approve.png)
 

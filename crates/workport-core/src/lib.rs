@@ -11,8 +11,8 @@ pub mod server;
 pub mod tools;
 
 pub use auth::{
-    ALL_SCOPES, AuthIdentity, AuthManager, CreatedBearerToken, PassphraseGuardStatus,
-    PendingOAuthApproval, passphrase,
+    ALL_SCOPES, AuthIdentity, AuthManager, CreatedBearerToken, OAuthPendingCallback,
+    OAuthResolvedCallback, PendingOAuthApproval,
 };
 pub use config::{
     AppConfig, CommandMatchMode, PermissionRule, RuleAction, RulesConfig, SecurityMode,
