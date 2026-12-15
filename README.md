@@ -12,7 +12,7 @@
 
 - **MCP Streamable HTTP (`/mcp`)**: Identity-bound `Mcp-Session-Id`, protocol version negotiation, and SSE keep-alive (`notifications/progress` / `: ping`).
 - **Dual Authentication**:
-  - **OAuth 2.1**: `/.well-known/*` discovery, RFC 7591 DCR, PKCE `S256`, RFC 8707 `resource` binding, refresh token rotation, and **desktop 6-digit pairing code verification**.
+  - **OAuth 2.1**: `/.well-known/*` discovery, RFC 7591 DCR, PKCE `S256`, RFC 8707 `resource` binding, refresh token rotation, and **in-browser confirmation** (with optional master passphrase protection).
   - **Bearer Tokens**: Fine-grained scopes, instant revocation, stored as Keychain-keyed **HMAC-SHA256** digests.
 - **Defense-in-Depth Security**:
   - Path whitelist (component matching, case/NFC normalization, `O_NOFOLLOW_ANY` symlink guard, ancestor-move prevention, hard-locked `~/.workport/`).
@@ -67,7 +67,7 @@ pnpm tauri build --bundles app,dmg
    - **Public HTTPS**: reverse proxy + `frp`, `tailscale funnel 18765`, Cloudflare Tunnel, or `ngrok http 18765`.
    - **Private mesh**: **Tailscale** direct peer-to-peer connection between your own devices.
 3. Set `Public Base URL` (e.g. `https://your-domain.example.com`) in **Network** when exposing over HTTPS, save, and click **Start**.
-4. Connect your agent to `<base-url>/mcp` via OAuth 2.1 (6-digit pairing code) or a scoped Bearer Token.
+4. Connect your agent to `<base-url>/mcp` via OAuth 2.1 (browser confirmation) or a scoped Bearer Token.
 5. *(Optional)* Copy the `SKILL.md` template from **Skill** (see [docs/CLIENT_INSTRUCTIONS.md](docs/CLIENT_INSTRUCTIONS.md)) into your agent instructions.
 
 ---

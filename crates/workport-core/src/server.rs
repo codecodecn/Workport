@@ -91,7 +91,14 @@ pub fn build_router(
         )
         .route("/oauth/register", post(oauth_register_handler))
         .route("/oauth/authorize", get(oauth_authorize_handler))
-        .route("/oauth/authorize/status", get(oauth_authorize_status_handler))
+        .route(
+            "/oauth/authorize/approve",
+            post(oauth_authorize_approve_handler),
+        )
+        .route(
+            "/oauth/authorize/deny",
+            post(oauth_authorize_deny_handler),
+        )
         .route(
             "/oauth/authorize/passphrase",
             post(oauth_authorize_passphrase_handler),
@@ -345,7 +352,7 @@ async fn oauth_authorize_handler(
         q.resource.as_deref(),
     );
 
-    let (pending, pairing_code, browser_cookie, csrf_token) = match started {
+    let (pending, browser_cookie, csrf_token) = match started {
         Ok(tuple) => tuple,
         Err((code, msg)) => {
             return (
@@ -371,11 +378,10 @@ async fn oauth_authorize_handler(
         &base_path,
         &pending.approval_id,
         &pending.client_name,
+        &pending.resource,
         &pending.redirect_host,
         &pending.redirect_uri,
-        pending.is_known_host,
         &pending.requested_scopes,
-        &pairing_code,
         &csrf_token,
         passphrase_enabled,
     );
@@ -404,14 +410,50 @@ async fn oauth_authorize_handler(
 }
 
 #[derive(Debug, Deserialize)]
-struct StatusQuery {
+struct WebApproveSubmit {
     approval_id: String,
+    csrf_token: String,
+    granted_scopes: Option<Vec<String>>,
 }
 
-async fn oauth_authorize_status_handler(
+async fn oauth_authorize_approve_handler(
     State(state): State<HttpServerState>,
     headers: HeaderMap,
-    Query(q): Query<StatusQuery>,
+    Json(body): Json<WebApproveSubmit>,
+) -> Response {
+    let Some(cookie_val) = extract_cookie(&headers, OAUTH_COOKIE_NAME) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Missing browser authorization session cookie" })),
+        )
+            .into_response();
+    };
+    match state.auth.approve_oauth_by_web(
+        &body.approval_id,
+        &cookie_val,
+        &body.csrf_token,
+        body.granted_scopes,
+    ) {
+        Ok(redirect_url) => Json(json!({ "status": "approved", "redirect_url": redirect_url }))
+            .into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WebDenySubmit {
+    approval_id: String,
+    csrf_token: String,
+}
+
+async fn oauth_authorize_deny_handler(
+    State(state): State<HttpServerState>,
+    headers: HeaderMap,
+    Json(body): Json<WebDenySubmit>,
 ) -> Response {
     let Some(cookie_val) = extract_cookie(&headers, OAUTH_COOKIE_NAME) else {
         return (
@@ -422,9 +464,10 @@ async fn oauth_authorize_status_handler(
     };
     match state
         .auth
-        .poll_authorization_status(&q.approval_id, &cookie_val)
+        .reject_oauth_by_web(&body.approval_id, &cookie_val, &body.csrf_token)
     {
-        Ok(val) => Json(val).into_response(),
+        Ok(redirect_url) => Json(json!({ "status": "denied", "redirect_url": redirect_url }))
+            .into_response(),
         Err((code, msg)) => (
             StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
             Json(json!({ "error": msg })),
@@ -438,6 +481,7 @@ struct PassphraseSubmit {
     approval_id: String,
     csrf_token: String,
     passphrase: String,
+    granted_scopes: Option<Vec<String>>,
 }
 
 async fn oauth_authorize_passphrase_handler(
@@ -457,6 +501,7 @@ async fn oauth_authorize_passphrase_handler(
         &cookie_val,
         &body.csrf_token,
         &body.passphrase,
+        body.granted_scopes,
     ) {
         Ok(redirect_url) => Json(json!({ "status": "approved", "redirect_url": redirect_url }))
             .into_response(),
@@ -761,47 +806,47 @@ fn render_authorize_html(
     base_path: &str,
     approval_id: &str,
     client_name: &str,
+    resource: &str,
     redirect_host: &str,
     redirect_uri: &str,
-    is_known_host: bool,
     scopes: &[String],
-    pairing_code: &str,
     csrf_token: &str,
     passphrase_enabled: bool,
 ) -> String {
     let esc_base_path = html_escape(base_path);
     let esc_client = html_escape(client_name);
+    let esc_resource = html_escape(resource);
     let esc_host = html_escape(redirect_host);
     let esc_uri = html_escape(redirect_uri);
-    let esc_scopes = html_escape(&scopes.join(", "));
     let esc_id = html_escape(approval_id);
     let esc_csrf = html_escape(csrf_token);
-    let esc_code = html_escape(pairing_code);
 
-    let host_badge = if is_known_host {
-        format!(
-            r#"<div style="padding:10px 12px;border-radius:8px;background:#0f291e;border:1px solid #166534;color:#86efac;font-size:13px;">Redirect host: <strong>{esc_host}</strong> (verified client)<div style="font-size:11px;color:#94a3b8;margin-top:4px;word-break:break-all;">{esc_uri}</div></div>"#
-        )
-    } else {
-        format!(
-            r#"<div style="padding:10px 12px;border-radius:8px;background:#3b0a12;border:1px solid #e11d48;color:#fda4af;font-size:13px;"><strong>Warning: Unverified redirect host {esc_host}</strong>. Only approve if you initiated this connection.<div style="font-size:11px;color:#fecdd3;margin-top:4px;word-break:break-all;">{esc_uri}</div></div>"#
-        )
-    };
+    let host_badge = format!(
+        r#"<div style="padding:10px 12px;border-radius:8px;background:#020617;border:1px solid #1e293b;color:#cbd5e1;font-size:13px;">Redirect host: <strong style="color:#f1f5f9;">{esc_host}</strong><div style="font-size:11px;color:#94a3b8;margin-top:4px;word-break:break-all;">{esc_uri}</div></div>"#
+    );
 
-    let passphrase_section = if passphrase_enabled {
+    let scopes_html: String = scopes
+        .iter()
+        .map(|s| {
+            let esc_s = html_escape(s);
+            format!(
+                r#"<label style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;background:#020617;border:1px solid #1e293b;cursor:pointer;font-size:12px;font-family:ui-monospace,SFMono-Regular,monospace;color:#e2e8f0;"><input type="checkbox" name="scope" value="{esc_s}" checked style="accent-color:#3b82f6;margin:0;" /><span>{esc_s}</span></label>"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let passphrase_input_html = if passphrase_enabled {
         r#"
-        <div style="margin-top:20px;padding-top:16px;border-top:1px solid #1e293b;">
-          <div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Fallback: enter your master passphrase if away from this desktop</div>
-          <form id="passphrase-form" style="display:flex;gap:8px;">
-            <input id="passphrase-input" type="password" placeholder="Enter Workport master passphrase" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:13px;" />
-            <button type="submit" style="padding:8px 14px;border-radius:8px;border:none;background:#2563eb;color:#fff;font-size:13px;cursor:pointer;">Confirm</button>
-          </form>
-          <div id="passphrase-error" style="color:#fda4af;font-size:12px;margin-top:6px;"></div>
-        </div>
-        "#
+      <div style="margin-top:16px;">
+        <label for="passphrase-input" style="display:block;font-size:12px;color:#94a3b8;margin-bottom:6px;">Master Passphrase</label>
+        <input id="passphrase-input" type="password" placeholder="Enter Workport master passphrase" autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:9px 12px;border-radius:8px;border:1px solid #334155;background:#020617;color:#f8fafc;font-size:13px;" />
+      </div>"#
     } else {
         ""
     };
+
+    let passphrase_flag = if passphrase_enabled { "true" } else { "false" };
 
     format!(
         r#"<!doctype html>
@@ -811,63 +856,113 @@ fn render_authorize_html(
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Workport OAuth Authorization</title>
 </head>
-<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#020617;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#020617;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:16px;box-sizing:border-box;">
   <div style="width:100%;max-width:440px;background:#0f172a;border:1px solid #1e293b;border-radius:16px;padding:24px;box-sizing:border-box;">
-    <h1 style="margin:0 0 6px;font-size:18px;">Workport Local Environment Authorization</h1>
-    <p style="margin:0 0 16px;font-size:13px;color:#94a3b8;">Client <strong style="color:#e2e8f0;">{esc_client}</strong> is requesting access (Scopes: {esc_scopes}).</p>
+    <h1 style="margin:0 0 6px;font-size:18px;">Workport MCP Authorization</h1>
+    <p style="margin:0 0 14px;font-size:13px;color:#94a3b8;">Client <strong style="color:#e2e8f0;">{esc_client}</strong> is requesting access to <code style="color:#cbd5e1;font-size:12px;">{esc_resource}</code>.</p>
     {host_badge}
-    <div style="margin-top:18px;padding:16px;border-radius:12px;background:#020617;border:1px solid #1e293b;text-align:center;">
-      <div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Enter this 6-digit pairing code in the local Workport desktop popup</div>
-      <div style="font-size:34px;font-weight:700;letter-spacing:8px;color:#60a5fa;font-family:ui-monospace,SFMono-Regular,monospace;">{esc_code}</div>
-      <div id="status-text" style="margin-top:10px;font-size:12px;color:#94a3b8;">Waiting for desktop confirmation...</div>
-    </div>
-    {passphrase_section}
+    <form id="authorize-form" style="margin-top:16px;">
+      <div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Requested Permissions</div>
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
+        {scopes_html}
+      </div>
+      {passphrase_input_html}
+      <div id="status-text" style="margin-top:12px;font-size:12px;color:#94a3b8;min-height:18px;"></div>
+      <div style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end;">
+        <button id="deny-btn" type="button" style="padding:9px 16px;border-radius:8px;border:1px solid #334155;background:transparent;color:#cbd5e1;font-size:13px;font-weight:500;cursor:pointer;">Deny</button>
+        <button id="approve-btn" type="submit" style="padding:9px 18px;border-radius:8px;border:none;background:#2563eb;color:#fff;font-size:13px;font-weight:600;cursor:pointer;">Approve</button>
+      </div>
+    </form>
   </div>
   <script>
     const basePath = "{esc_base_path}";
     const approvalId = "{esc_id}";
     const csrfToken = "{esc_csrf}";
-    async function poll() {{
-      try {{
-        const res = await fetch(basePath + '/oauth/authorize/status?approval_id=' + encodeURIComponent(approvalId));
-        const data = await res.json();
-        if (data.status === 'approved' && data.redirect_url) {{
-          document.getElementById('status-text').textContent = 'Approved, redirecting back to client...';
-          window.location.href = data.redirect_url;
-          return;
-        }}
-        if (data.status === 'denied') {{
-          document.getElementById('status-text').textContent = 'Authorization rejected: ' + (data.reason || '');
-          return;
-        }}
-        if (data.status === 'expired') {{
-          document.getElementById('status-text').textContent = 'Authorization request expired. Please try again.';
-          return;
-        }}
-      }} catch (e) {{}}
-      setTimeout(poll, 1500);
+    const passphraseRequired = {passphrase_flag};
+    const form = document.getElementById('authorize-form');
+    const approveBtn = document.getElementById('approve-btn');
+    const denyBtn = document.getElementById('deny-btn');
+    const statusEl = document.getElementById('status-text');
+
+    function setBusy(busy) {{
+      approveBtn.disabled = busy;
+      denyBtn.disabled = busy;
+      approveBtn.style.opacity = busy ? '0.6' : '1';
+      denyBtn.style.opacity = busy ? '0.6' : '1';
     }}
-    poll();
-    const form = document.getElementById('passphrase-form');
-    if (form) {{
-      form.addEventListener('submit', async (ev) => {{
-        ev.preventDefault();
-        const errEl = document.getElementById('passphrase-error');
-        errEl.textContent = '';
-        const val = document.getElementById('passphrase-input').value;
-        const res = await fetch(basePath + '/oauth/authorize/passphrase', {{
+
+    function setStatus(msg, isError) {{
+      statusEl.textContent = msg;
+      statusEl.style.color = isError ? '#fda4af' : '#94a3b8';
+    }}
+
+    function selectedScopes() {{
+      return Array.from(document.querySelectorAll('input[name="scope"]:checked')).map((el) => el.value);
+    }}
+
+    form.addEventListener('submit', async (ev) => {{
+      ev.preventDefault();
+      const scopes = selectedScopes();
+      if (scopes.length === 0) {{
+        setStatus('Please select at least one permission scope.', true);
+        return;
+      }}
+      let endpoint = basePath + '/oauth/authorize/approve';
+      const payload = {{ approval_id: approvalId, csrf_token: csrfToken, granted_scopes: scopes }};
+      if (passphraseRequired) {{
+        const pwdEl = document.getElementById('passphrase-input');
+        const pwd = pwdEl ? pwdEl.value : '';
+        if (!pwd) {{
+          setStatus('Please enter your master passphrase.', true);
+          return;
+        }}
+        endpoint = basePath + '/oauth/authorize/passphrase';
+        payload.passphrase = pwd;
+      }}
+      setBusy(true);
+      setStatus('Authorizing...', false);
+      try {{
+        const res = await fetch(endpoint, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ approval_id: approvalId, csrf_token: csrfToken, passphrase: val }})
+          body: JSON.stringify(payload)
         }});
         const data = await res.json();
         if (res.ok && data.redirect_url) {{
+          setStatus('Approved, redirecting back to client...', false);
           window.location.href = data.redirect_url;
         }} else {{
-          errEl.textContent = data.error || 'Verification failed';
+          setBusy(false);
+          setStatus(data.error || 'Authorization failed', true);
         }}
-      }});
-    }}
+      }} catch (e) {{
+        setBusy(false);
+        setStatus('Network error, please try again.', true);
+      }}
+    }});
+
+    denyBtn.addEventListener('click', async () => {{
+      setBusy(true);
+      setStatus('Denying authorization...', false);
+      try {{
+        const res = await fetch(basePath + '/oauth/authorize/deny', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ approval_id: approvalId, csrf_token: csrfToken }})
+        }});
+        const data = await res.json();
+        if (res.ok && data.redirect_url) {{
+          setStatus('Authorization denied, redirecting back to client...', false);
+          window.location.href = data.redirect_url;
+        }} else {{
+          setBusy(false);
+          setStatus(data.error || 'Failed to deny authorization', true);
+        }}
+      }} catch (e) {{
+        setBusy(false);
+        setStatus('Network error, please try again.', true);
+      }}
+    }});
   </script>
 </body>
 </html>"#

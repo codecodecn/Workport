@@ -189,36 +189,58 @@ async fn full_oauth_2_1_pkce_rfc8707_and_mcp_session_flow() {
     let html_bytes = to_bytes(auth_resp.into_body(), 1024 * 1024).await.unwrap();
     let html = String::from_utf8(html_bytes.to_vec()).unwrap();
 
-    // Extract 6-digit pairing code from HTML (simulating user reading browser and typing on desktop)
-    let pending_list = h.auth.list_pending_oauth_approvals();
-    assert_eq!(pending_list.len(), 1);
-    let approval_id = pending_list[0].approval_id.clone();
+    // Extract approval_id and csrf_token from HTML
+    let id_marker = "const approvalId = \"";
+    let id_start = html.find(id_marker).unwrap() + id_marker.len();
+    let id_end = html[id_start..].find('"').unwrap() + id_start;
+    let approval_id = html[id_start..id_end].to_string();
 
-    let marker = "letter-spacing:8px;color:#60a5fa;font-family:ui-monospace,SFMono-Regular,monospace;\">";
-    let code_start = html.find(marker).unwrap() + marker.len();
-    let pairing_code = &html[code_start..code_start + 6];
-    assert_eq!(pairing_code.len(), 6);
+    let csrf_marker = "const csrfToken = \"";
+    let csrf_start = html.find(csrf_marker).unwrap() + csrf_marker.len();
+    let csrf_end = html[csrf_start..].find('"').unwrap() + csrf_start;
+    let csrf_token = html[csrf_start..csrf_end].to_string();
 
-    // 5. Wrong pairing code rejected; valid code approved with narrowed scope (tools:read only)
-    assert!(
-        h.auth
-            .approve_oauth_by_desktop(&approval_id, "000000", vec!["tools:read".into()])
-            .is_err()
-    );
-    h.auth
-        .approve_oauth_by_desktop(&approval_id, pairing_code, vec!["tools:read".into()])
-        .unwrap();
-
-    // 6. Browser polls status with cookie to receive redirect_url and code
-    let poll_req = Request::builder()
-        .uri(format!("/oauth/authorize/status?approval_id={approval_id}"))
+    // 5. Missing cookie or wrong CSRF rejected; valid web confirmation approved with narrowed scope (tools:read only)
+    let bad_csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/authorize/approve")
         .header(header::HOST, "dev.example.com")
         .header(header::COOKIE, &cookie_pair)
-        .body(Body::empty())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "approval_id": approval_id,
+                "csrf_token": "wrong-csrf",
+                "granted_scopes": ["tools:read"]
+            })
+            .to_string(),
+        ))
         .unwrap();
-    let poll_json = read_json(h.router.clone().oneshot(poll_req).await.unwrap()).await;
-    assert_eq!(poll_json["status"], "approved");
-    let redirect_url = Url::parse(poll_json["redirect_url"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        h.router.clone().oneshot(bad_csrf_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let approve_req = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/authorize/approve")
+        .header(header::HOST, "dev.example.com")
+        .header(header::COOKIE, &cookie_pair)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "approval_id": approval_id,
+                "csrf_token": csrf_token,
+                "granted_scopes": ["tools:read"]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let approve_resp = h.router.clone().oneshot(approve_req).await.unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+    let approve_json = read_json(approve_resp).await;
+    assert_eq!(approve_json["status"], "approved");
+    let redirect_url = Url::parse(approve_json["redirect_url"].as_str().unwrap()).unwrap();
     let auth_code = redirect_url
         .query_pairs()
         .find(|(k, _)| k == "code")
@@ -382,13 +404,77 @@ async fn full_oauth_2_1_pkce_rfc8707_and_mcp_session_flow() {
 }
 
 #[tokio::test]
+async fn web_oauth_deny_returns_access_denied_redirect() {
+    let h = setup_harness();
+    let client = h
+        .auth
+        .register_client(Some("Test".into()), vec!["https://claude.ai/cb".into()])
+        .unwrap();
+    let (pending, cookie, csrf) = h
+        .auth
+        .start_authorization(
+            &client.client_id,
+            "https://claude.ai/cb",
+            Some("tools:read"),
+            Some("state-123".into()),
+            "abcdefghijklmnopqrstuvwxyz1234567890",
+            "S256",
+            None,
+        )
+        .unwrap();
+
+    let deny_req = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/authorize/deny")
+        .header(header::HOST, "dev.example.com")
+        .header(header::COOKIE, format!("wp_oauth_sid={cookie}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "approval_id": pending.approval_id,
+                "csrf_token": csrf
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let deny_resp = h.router.clone().oneshot(deny_req).await.unwrap();
+    assert_eq!(deny_resp.status(), StatusCode::OK);
+    let deny_json = read_json(deny_resp).await;
+    assert_eq!(deny_json["status"], "denied");
+    let redirect = Url::parse(deny_json["redirect_url"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        redirect
+            .query_pairs()
+            .find(|(k, _)| k == "error")
+            .unwrap()
+            .1,
+        "access_denied"
+    );
+    assert_eq!(
+        redirect
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1,
+        "state-123"
+    );
+
+    // Cannot approve after denial
+    let err = h
+        .auth
+        .approve_oauth_by_web(&pending.approval_id, &cookie, &csrf, None)
+        .unwrap_err();
+    assert_eq!(err.0, 409);
+}
+
+#[tokio::test]
 async fn passphrase_channel_disabled_by_default_and_locks_after_5_failures() {
     let h = setup_harness();
     let client = h
         .auth
         .register_client(Some("Test".into()), vec!["https://claude.ai/cb".into()])
         .unwrap();
-    let (pending, _code, cookie, csrf) = h
+    let (pending, cookie, csrf) = h
         .auth
         .start_authorization(
             &client.client_id,
@@ -404,16 +490,29 @@ async fn passphrase_channel_disabled_by_default_and_locks_after_5_failures() {
     // Disabled by default
     let err = h
         .auth
-        .approve_oauth_by_passphrase(&pending.approval_id, &cookie, &csrf, "any-password-1234")
+        .approve_oauth_by_passphrase(
+            &pending.approval_id,
+            &cookie,
+            &csrf,
+            "any-password-1234",
+            None,
+        )
         .unwrap_err();
     assert_eq!(err.0, 403);
 
-    // Enable passphrase fallback channel
+    // Enable passphrase protection
     {
         let mut cfg = h.config.write().unwrap();
         cfg.passphrase_channel_enabled = true;
         cfg.passphrase_hash = Some(passphrase::hash_passphrase("super-secret-passphrase").unwrap());
     }
+
+    // Direct web approval without passphrase is now blocked
+    let direct_err = h
+        .auth
+        .approve_oauth_by_web(&pending.approval_id, &cookie, &csrf, None)
+        .unwrap_err();
+    assert_eq!(direct_err.0, 403);
 
     // 5 consecutive failures trigger global lockout
     for attempt in 1..=5 {
@@ -422,14 +521,26 @@ async fn passphrase_channel_disabled_by_default_and_locks_after_5_failures() {
             // Verify exponential backoff returns 429 on immediate retry
             let retry_err = h
                 .auth
-                .approve_oauth_by_passphrase(&pending.approval_id, &cookie, &csrf, "wrong-password")
+                .approve_oauth_by_passphrase(
+                    &pending.approval_id,
+                    &cookie,
+                    &csrf,
+                    "wrong-password",
+                    None,
+                )
                 .unwrap_err();
             assert_eq!(retry_err.0, 429);
             break;
         }
         let wrong = h
             .auth
-            .approve_oauth_by_passphrase(&pending.approval_id, &cookie, &csrf, "wrong-password")
+            .approve_oauth_by_passphrase(
+                &pending.approval_id,
+                &cookie,
+                &csrf,
+                "wrong-password",
+                None,
+            )
             .unwrap_err();
         assert_eq!(wrong.0, 401);
         assert_eq!(h.auth.passphrase_guard_status().failed_attempts, 1);
@@ -444,6 +555,7 @@ async fn passphrase_channel_disabled_by_default_and_locks_after_5_failures() {
             &cookie,
             &csrf,
             "super-secret-passphrase",
+            None,
         )
         .unwrap();
     assert!(redirect.starts_with("https://claude.ai/cb?code="));

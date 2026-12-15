@@ -40,7 +40,6 @@ export interface AppSnapshot {
   mcp_running: boolean
   integrity_warning: string | null
   passphrase_guard: PassphraseGuardStatus
-  pending_oauth_count: number
   pending_tool_count: number
   running_process_count: number
 }
@@ -85,19 +84,6 @@ export interface OAuthClientRecord {
   redirect_uris: string[]
   created_at: string
   last_used_at: string | null
-}
-
-export interface PendingOAuthApproval {
-  approval_id: string
-  client_id: string
-  client_name: string
-  redirect_uri: string
-  redirect_host: string
-  is_known_host: boolean
-  requested_scopes: string[]
-  resource: string
-  created_at: string
-  expires_at: string
 }
 
 export interface PendingToolApproval {

@@ -11,7 +11,6 @@ import type {
   MemoryDocument,
   MemoryMeta,
   OAuthClientRecord,
-  PendingOAuthApproval,
   PendingToolApproval,
   ProcessLogsResult,
   RulesConfig,
@@ -46,7 +45,6 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
     locked: false,
     next_retry_at: null,
   },
-  pending_oauth_count: 0,
   pending_tool_count: 0,
   running_process_count: 0,
 }
@@ -64,7 +62,6 @@ export function useWorkport() {
   const rulesConfig = ref<RulesConfig>(structuredClone(FALLBACK_RULES))
   const bearerTokens = ref<BearerTokenRecord[]>([])
   const oauthClients = ref<OAuthClientRecord[]>([])
-  const pendingOAuthApprovals = ref<PendingOAuthApproval[]>([])
   const pendingToolApprovals = ref<PendingToolApproval[]>([])
   const bgProcesses = ref<BackgroundProcessInfo[]>([])
   const memories = ref<MemoryMeta[]>([])
@@ -74,7 +71,6 @@ export function useWorkport() {
   const inTauri = isTauriRuntime()
 
   let unlistenState: UnlistenFn | null = null
-  let unlistenOAuth: UnlistenFn | null = null
   let unlistenTool: UnlistenFn | null = null
 
   async function refreshAll() {
@@ -83,12 +79,11 @@ export function useWorkport() {
       return
     }
     try {
-      const [snap, rules, tokens, clients, pOAuth, pTools, procs, mems, logs] = await Promise.all([
+      const [snap, rules, tokens, clients, pTools, procs, mems, logs] = await Promise.all([
         invoke<AppSnapshot>('get_app_snapshot'),
         invoke<RulesConfig>('get_rules_config'),
         invoke<BearerTokenRecord[]>('list_bearer_tokens'),
         invoke<OAuthClientRecord[]>('list_oauth_clients'),
-        invoke<PendingOAuthApproval[]>('list_pending_oauth_approvals'),
         invoke<PendingToolApproval[]>('list_pending_tool_approvals'),
         invoke<BackgroundProcessInfo[]>('list_bg_processes'),
         invoke<MemoryMeta[]>('list_memories'),
@@ -98,7 +93,6 @@ export function useWorkport() {
       rulesConfig.value = rules
       bearerTokens.value = tokens
       oauthClients.value = clients
-      pendingOAuthApprovals.value = pOAuth
       pendingToolApprovals.value = pTools
       bgProcesses.value = procs
       memories.value = mems
@@ -241,40 +235,6 @@ export function useWorkport() {
     }
   }
 
-  async function approveOAuth(
-    approvalId: string,
-    pairingCode: string,
-    grantedScopes: string[],
-  ): Promise<string | null> {
-    if (!inTauri) return null
-    try {
-      snapshot.value = await invoke<AppSnapshot>('approve_oauth_request', {
-        approvalId,
-        pairingCode,
-        grantedScopes,
-      })
-      pendingOAuthApprovals.value = await invoke<PendingOAuthApproval[]>(
-        'list_pending_oauth_approvals',
-      )
-      oauthClients.value = await invoke<OAuthClientRecord[]>('list_oauth_clients')
-      return null
-    } catch (err) {
-      return String(err)
-    }
-  }
-
-  async function rejectOAuth(approvalId: string) {
-    if (!inTauri) return
-    try {
-      snapshot.value = await invoke<AppSnapshot>('reject_oauth_request', { approvalId })
-      pendingOAuthApprovals.value = await invoke<PendingOAuthApproval[]>(
-        'list_pending_oauth_approvals',
-      )
-    } catch (err) {
-      errorMessage.value = String(err)
-    }
-  }
-
   async function resolveToolApproval(approvalId: string, decision: ApprovalDecision) {
     if (!inTauri) return
     try {
@@ -403,11 +363,6 @@ export function useWorkport() {
       unlistenState = await listen<AppSnapshot>('workport://state-changed', (event) => {
         snapshot.value = event.payload
       })
-      unlistenOAuth = await listen<PendingOAuthApproval>('workport://oauth-pending', (event) => {
-        if (!pendingOAuthApprovals.value.some((p) => p.approval_id === event.payload.approval_id)) {
-          pendingOAuthApprovals.value = [event.payload, ...pendingOAuthApprovals.value]
-        }
-      })
       unlistenTool = await listen<PendingToolApproval>(
         'workport://tool-approval-pending',
         (event) => {
@@ -423,7 +378,6 @@ export function useWorkport() {
 
   onUnmounted(() => {
     if (unlistenState) unlistenState()
-    if (unlistenOAuth) unlistenOAuth()
     if (unlistenTool) unlistenTool()
   })
 
@@ -432,7 +386,6 @@ export function useWorkport() {
     rulesConfig,
     bearerTokens,
     oauthClients,
-    pendingOAuthApprovals,
     pendingToolApprovals,
     bgProcesses,
     memories,
@@ -450,8 +403,6 @@ export function useWorkport() {
     createToken,
     revokeToken,
     revokeOAuthClient,
-    approveOAuth,
-    rejectOAuth,
     resolveToolApproval,
     refreshProcesses,
     readProcessLogs,

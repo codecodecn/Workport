@@ -12,7 +12,7 @@ use workport_core::{
     AppConfig, ApprovalDecision, AuditLogEntry, AuthManager, BackgroundProcessInfo,
     BearerTokenRecord, CreatedBearerToken, Database, InMemorySecretProvider,
     KeyringSecretProvider, McpServerHandle, MemoryDocument, MemoryMeta, OAuthClientRecord,
-    PassphraseGuardStatus, PendingOAuthApproval, PendingToolApproval, ProcessLogsResult,
+    PassphraseGuardStatus, PendingToolApproval, ProcessLogsResult,
     ProcessManager, RulesConfig, SecretProvider, SecurityMode, ToolApprovalQueue, WorkportPaths,
     WorkportStorage, memory, passphrase, start_http_server,
 };
@@ -39,7 +39,6 @@ pub struct AppSnapshot {
     pub mcp_running: bool,
     pub integrity_warning: Option<String>,
     pub passphrase_guard: PassphraseGuardStatus,
-    pub pending_oauth_count: usize,
     pub pending_tool_count: usize,
     pub running_process_count: usize,
 }
@@ -139,7 +138,6 @@ impl DesktopState {
             mcp_running,
             integrity_warning,
             passphrase_guard: self.auth.passphrase_guard_status(),
-            pending_oauth_count: self.auth.list_pending_oauth_approvals().len(),
             pending_tool_count: self.approval_queue.list_pending().len(),
             running_process_count,
         }
@@ -402,39 +400,6 @@ fn revoke_oauth_client(state: State<'_, DesktopState>, client_id: String) -> Res
 }
 
 #[tauri::command]
-fn list_pending_oauth_approvals(state: State<'_, DesktopState>) -> Vec<PendingOAuthApproval> {
-    state.auth.list_pending_oauth_approvals()
-}
-
-#[tauri::command]
-fn approve_oauth_request(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-    approval_id: String,
-    pairing_code: String,
-    granted_scopes: Vec<String>,
-) -> Result<AppSnapshot, String> {
-    state
-        .auth
-        .approve_oauth_by_desktop(&approval_id, &pairing_code, granted_scopes)?;
-    let snap = state.snapshot();
-    let _ = app.emit("workport://state-changed", &snap);
-    Ok(snap)
-}
-
-#[tauri::command]
-fn reject_oauth_request(
-    app: AppHandle,
-    state: State<'_, DesktopState>,
-    approval_id: String,
-) -> Result<AppSnapshot, String> {
-    state.auth.reject_oauth_by_desktop(&approval_id)?;
-    let snap = state.snapshot();
-    let _ = app.emit("workport://state-changed", &snap);
-    Ok(snap)
-}
-
-#[tauri::command]
 fn list_pending_tool_approvals(state: State<'_, DesktopState>) -> Vec<PendingToolApproval> {
     state.approval_queue.list_pending()
 }
@@ -637,15 +602,6 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
             if let Some(st) = app.try_state::<DesktopState>() {
-                let h1 = app_handle.clone();
-                st.auth.set_on_pending_callback(Arc::new(move |pending| {
-                    show_main_window(&h1);
-                    let _ = h1.emit("workport://oauth-pending", &pending);
-                    if let Some(state_ref) = h1.try_state::<DesktopState>() {
-                        let _ = h1.emit("workport://state-changed", &state_ref.snapshot());
-                    }
-                }));
-
                 let h2 = app_handle.clone();
                 st.approval_queue
                     .set_on_pending_callback(Arc::new(move |pending| {
@@ -681,9 +637,6 @@ pub fn run() {
             revoke_bearer_token,
             list_oauth_clients,
             revoke_oauth_client,
-            list_pending_oauth_approvals,
-            approve_oauth_request,
-            reject_oauth_request,
             list_pending_tool_approvals,
             resolve_tool_approval,
             list_bg_processes,

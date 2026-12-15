@@ -37,7 +37,6 @@ flowchart LR
         Tools --> Net["HTTP Client (Self-Port / Metadata Guard)"]
         Policy -.->|"Tauri Event / IPC"| UI["Vue 3 Desktop UI & Menu Bar Tray"]
         Proc -.->|"Live Logs / Status"| UI
-        Auth -.->|"OAuth Pairing Code Approval Modal"| UI
     end
 ```
 
@@ -54,7 +53,7 @@ Workport/
 │       ├── src/
 │       │   ├── config.rs        # Static config persistence (0600 atomic write + Keychain HMAC)
 │       │   ├── db.rs            # SQLite (WAL): Auth Tokens/Clients & audit logs
-│       │   ├── auth/            # Bearer Token + OAuth 2.1 (PKCE / DCR / RFC 8707 / Pairing)
+│       │   ├── auth/            # Bearer Token + OAuth 2.1 (PKCE / DCR / RFC 8707 / Web Consent)
 │       │   ├── security/        # Path escape guard, blacklist/ancestor checks, policy engine, approval queue
 │       │   ├── mcp/             # Streamable HTTP JSON-RPC 2.0, Sessions, SSE keep-alive
 │       │   ├── tools/           # 18 MCP tools with explicit Tool Annotations
@@ -105,11 +104,11 @@ Both Bearer Tokens and OAuth Tokens enforce:
 - Unauthenticated `/mcp` returns `401 Unauthorized` with `WWW-Authenticate: Bearer resource_metadata="<public_base_url>/.well-known/oauth-protected-resource"`.
 - `GET /.well-known/oauth-protected-resource` (`resource = "<public_base_url>/mcp"`) and `GET /.well-known/oauth-authorization-server` (`scopes_supported`).
 - `POST /oauth/register` (RFC 7591 DCR): allows only `https://` `redirect_uris` (except `http://localhost` / `http://127.0.0.1`), rate-limited, auto-pruning idle/unauthorized clients.
-- `GET /oauth/authorize` & `POST /oauth/authorize/confirm`: exact `redirect_uri` match, minimal default scope (`tools:read`) with desktop scope narrowing, single-use authorization codes (60s TTL) bound to `client_id`, `redirect_uri`, `code_challenge`, and `resource`.
+- `GET /oauth/authorize` & `POST /oauth/authorize/approve` / `POST /oauth/authorize/deny`: exact `redirect_uri` match, minimal default scope (`tools:read`) with in-browser scope narrowing, single-use authorization codes (60s TTL) bound to `client_id`, `redirect_uri`, `code_challenge`, and `resource`.
 - `POST /oauth/token`: `authorization_code` + PKCE `S256` + RFC 8707 `resource` (`aud` check) + `refresh_token` rotation.
-- **Anti-phishing, anti-fatigue & anti-bruteforce**:
-  1. **Mandatory 6-digit Pairing Code**: `/oauth/authorize` issues a browser-bound `HttpOnly` session cookie + CSRF token and displays the `redirect_uri` host (highlighting unknown hosts in red) alongside a 6-digit one-time pairing code. The desktop modal requires typing this exact code before approving.
-  2. **Optional Master Passphrase Fallback (off by default)**: Requires >= 10 characters (Argon2id hashed), enforces global failure counting, exponential backoff, and global lockout after 5 consecutive failures (manual desktop unlock required).
+- **Anti-phishing, anti-clickjacking & anti-bruteforce**:
+  1. **Direct Web Confirmation with Session & CSRF Guard**: `/oauth/authorize` issues a browser-bound `HttpOnly` session cookie + CSRF token (`X-Frame-Options: DENY`, `CSP: frame-ancestors 'none'`), displays the `redirect_uri` and requested scopes, and lets the user approve or deny directly in the browser.
+  2. **Optional Master Passphrase Protection (off by default)**: Requires >= 10 characters (Argon2id hashed) on the web confirmation page, enforces global failure counting, exponential backoff, and global lockout after 5 consecutive failures (manual desktop unlock required).
   3. **Global Rate Limiting** on `/oauth/register` and `/oauth/authorize`.
 
 ---

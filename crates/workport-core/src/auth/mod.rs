@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
-use rand::{Rng, RngCore};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -67,7 +67,7 @@ pub struct CreatedBearerToken {
     pub raw_token: String,
 }
 
-/// Pending OAuth authorization request pushed to the desktop UI.
+/// Pending OAuth authorization request metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingOAuthApproval {
     pub approval_id: String,
@@ -75,18 +75,16 @@ pub struct PendingOAuthApproval {
     pub client_name: String,
     pub redirect_uri: String,
     pub redirect_host: String,
-    pub is_known_host: bool,
     pub requested_scopes: Vec<String>,
     pub resource: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
-/// Internal pending OAuth record (holds pairing code, browser cookie, and CSRF token; pairing code is never sent to desktop UI).
+/// Internal pending OAuth record (holds browser cookie and CSRF token for web confirmation).
 #[derive(Debug, Clone)]
 pub(crate) struct InternalPendingApproval {
     pub public: PendingOAuthApproval,
-    pub pairing_code: String,
     pub browser_cookie: String,
     pub csrf_token: String,
     pub state: Option<String>,
@@ -97,8 +95,8 @@ pub(crate) struct InternalPendingApproval {
 #[derive(Debug, Clone)]
 pub(crate) enum ApprovalOutcome {
     Pending,
-    Approved { redirect_url: String },
-    Denied { reason: String },
+    Approved,
+    Denied,
 }
 
 /// Single-use authorization code (TTL <= 60s).
@@ -212,9 +210,6 @@ impl PassphraseGuard {
     }
 }
 
-/// Desktop notification callback triggered when a new OAuth request is queued.
-pub type OAuthPendingCallback = Arc<dyn Fn(PendingOAuthApproval) + Send + Sync>;
-
 /// Authentication and OAuth 2.1 state manager.
 pub struct AuthManager {
     db: Arc<Database>,
@@ -225,7 +220,6 @@ pub struct AuthManager {
     register_limiter: Mutex<SlidingWindowLimiter>,
     authorize_limiter: Mutex<SlidingWindowLimiter>,
     passphrase_guard: Mutex<PassphraseGuard>,
-    on_pending: RwLock<Option<OAuthPendingCallback>>,
 }
 
 impl AuthManager {
@@ -239,12 +233,7 @@ impl AuthManager {
             register_limiter: Mutex::new(SlidingWindowLimiter::new(Duration::minutes(1), 20)),
             authorize_limiter: Mutex::new(SlidingWindowLimiter::new(Duration::minutes(1), 15)),
             passphrase_guard: Mutex::new(PassphraseGuard::new()),
-            on_pending: RwLock::new(None),
         }
-    }
-
-    pub fn set_on_pending_callback(&self, cb: OAuthPendingCallback) {
-        *self.on_pending.write().expect("on_pending lock poisoned") = Some(cb);
     }
 
     /// Return the active external Base URL (falls back to local address if Public Base URL is unset).
@@ -423,7 +412,7 @@ impl AuthManager {
         code_challenge: &str,
         code_challenge_method: &str,
         resource_param: Option<&str>,
-    ) -> std::result::Result<(PendingOAuthApproval, String, String, String), (u16, String)> {
+    ) -> std::result::Result<(PendingOAuthApproval, String, String), (u16, String)> {
         if !self
             .authorize_limiter
             .lock()
@@ -481,11 +470,9 @@ impl AuthManager {
             .host_str()
             .unwrap_or("unknown")
             .to_ascii_lowercase();
-        let is_known_host = KNOWN_CLIENT_HOSTS.iter().any(|&h| h == redirect_host);
 
         let now = Utc::now();
         let approval_id = Uuid::new_v4().to_string();
-        let pairing_code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32));
         let browser_cookie = random_hex(24);
         let csrf_token = random_hex(24);
 
@@ -495,7 +482,6 @@ impl AuthManager {
             client_name: client.client_name,
             redirect_uri: redirect_uri.to_string(),
             redirect_host,
-            is_known_host,
             requested_scopes,
             resource,
             created_at: now,
@@ -504,7 +490,6 @@ impl AuthManager {
 
         let internal = InternalPendingApproval {
             public: public.clone(),
-            pairing_code: pairing_code.clone(),
             browser_cookie: browser_cookie.clone(),
             csrf_token: csrf_token.clone(),
             state,
@@ -521,138 +506,127 @@ impl AuthManager {
             map.insert(approval_id, internal);
         }
 
-        if let Some(cb) = self.on_pending.read().expect("on_pending poisoned").as_ref() {
-            cb(public.clone());
-        }
-
-        Ok((public, pairing_code, browser_cookie, csrf_token))
+        Ok((public, browser_cookie, csrf_token))
     }
 
-    pub fn list_pending_oauth_approvals(&self) -> Vec<PendingOAuthApproval> {
-        let now = Utc::now();
-        let mut map = self
-            .pending_approvals
-            .lock()
-            .expect("pending_approvals poisoned");
-        map.retain(|_, v| v.public.expires_at > now);
-        map.values()
-            .filter(|v| matches!(v.decision, ApprovalOutcome::Pending))
-            .map(|v| v.public.clone())
-            .collect()
-    }
-
-    /// Approve OAuth authorization from desktop using the 6-digit pairing code (supports scope narrowing).
-    pub fn approve_oauth_by_desktop(
-        &self,
-        approval_id: &str,
-        pairing_code_input: &str,
-        granted_scopes: Vec<String>,
-    ) -> std::result::Result<(), String> {
-        let now = Utc::now();
-        let mut map = self
-            .pending_approvals
-            .lock()
-            .expect("pending_approvals poisoned");
-        let entry = map
-            .get_mut(approval_id)
-            .ok_or_else(|| "Authorization request not found or expired".to_string())?;
-
-        if entry.public.expires_at <= now {
-            map.remove(approval_id);
-            return Err("Authorization request expired".into());
-        }
-        if !matches!(entry.decision, ApprovalOutcome::Pending) {
-            return Err("Authorization request already resolved".into());
-        }
-
-        let trimmed = pairing_code_input.trim();
-        let code_matches: bool = trimmed
-            .as_bytes()
-            .ct_eq(entry.pairing_code.as_bytes())
-            .into();
-        if !code_matches {
-            return Err("Pairing code mismatch; check the 6-digit code in your browser".into());
-        }
-
-        let final_scopes = sanitize_scopes(&granted_scopes);
-        if final_scopes.is_empty() {
-            return Err("At least one scope must be granted".into());
-        }
-
-        let redirect_url = self.issue_auth_code_for_entry(entry, final_scopes)?;
-        entry.decision = ApprovalOutcome::Approved { redirect_url };
-        Ok(())
-    }
-
-    /// Reject OAuth authorization from desktop.
-    pub fn reject_oauth_by_desktop(&self, approval_id: &str) -> std::result::Result<(), String> {
-        let mut map = self
-            .pending_approvals
-            .lock()
-            .expect("pending_approvals poisoned");
-        let entry = map
-            .get_mut(approval_id)
-            .ok_or_else(|| "Authorization request not found or expired".to_string())?;
-        entry.decision = ApprovalOutcome::Denied {
-            reason: "User rejected authorization on desktop".into(),
-        };
-        Ok(())
-    }
-
-    /// Browser status polling (strictly validates HttpOnly cookie).
-    pub fn poll_authorization_status(
+    /// Approve OAuth authorization directly from the browser confirmation page (supports scope narrowing).
+    pub fn approve_oauth_by_web(
         &self,
         approval_id: &str,
         cookie_value: &str,
-    ) -> std::result::Result<serde_json::Value, (u16, String)> {
-        let now = Utc::now();
-        let map = self
+        csrf_token: &str,
+        granted_scopes: Option<Vec<String>>,
+    ) -> std::result::Result<String, (u16, String)> {
+        let passphrase_required = {
+            let cfg = self.config.read().expect("config poisoned");
+            cfg.passphrase_channel_enabled && cfg.passphrase_hash.is_some()
+        };
+        if passphrase_required {
+            return Err((
+                403,
+                "Master passphrase is required to confirm authorization".into(),
+            ));
+        }
+
+        let mut map = self
             .pending_approvals
             .lock()
             .expect("pending_approvals poisoned");
         let entry = map
-            .get(approval_id)
-            .ok_or_else(|| (404, "Authorization session not found or expired".to_string()))?;
+            .get_mut(approval_id)
+            .ok_or_else(|| (404, "Authorization request not found or expired".to_string()))?;
 
         let cookie_ok: bool = cookie_value
             .as_bytes()
             .ct_eq(entry.browser_cookie.as_bytes())
             .into();
-        if !cookie_ok {
-            return Err((403, "Browser session validation failed".into()));
+        let csrf_ok: bool = csrf_token
+            .as_bytes()
+            .ct_eq(entry.csrf_token.as_bytes())
+            .into();
+        if !cookie_ok || !csrf_ok {
+            return Err((403, "Session or CSRF validation failed".into()));
+        }
+        if entry.public.expires_at <= Utc::now() {
+            map.remove(approval_id);
+            return Err((410, "Authorization request expired".into()));
+        }
+        if !matches!(entry.decision, ApprovalOutcome::Pending) {
+            return Err((409, "Authorization request already resolved".into()));
         }
 
-        if entry.public.expires_at <= now {
-            return Ok(serde_json::json!({ "status": "expired" }));
-        }
-
-        match &entry.decision {
-            ApprovalOutcome::Pending => Ok(serde_json::json!({ "status": "pending" })),
-            ApprovalOutcome::Approved { redirect_url } => Ok(serde_json::json!({
-                "status": "approved",
-                "redirect_url": redirect_url,
-            })),
-            ApprovalOutcome::Denied { reason } => Ok(serde_json::json!({
-                "status": "denied",
-                "reason": reason,
-            })),
-        }
+        let final_scopes = resolve_granted_scopes(&entry.public.requested_scopes, granted_scopes)?;
+        let redirect_url = self
+            .issue_auth_code_for_entry(entry, final_scopes)
+            .map_err(|e| (500, e))?;
+        entry.decision = ApprovalOutcome::Approved;
+        Ok(redirect_url)
     }
 
-    /// Optional master passphrase fallback (off by default, locks globally after 5 failures).
+    /// Reject OAuth authorization directly from the browser confirmation page.
+    pub fn reject_oauth_by_web(
+        &self,
+        approval_id: &str,
+        cookie_value: &str,
+        csrf_token: &str,
+    ) -> std::result::Result<String, (u16, String)> {
+        let mut map = self
+            .pending_approvals
+            .lock()
+            .expect("pending_approvals poisoned");
+        let entry = map
+            .get_mut(approval_id)
+            .ok_or_else(|| (404, "Authorization request not found or expired".to_string()))?;
+
+        let cookie_ok: bool = cookie_value
+            .as_bytes()
+            .ct_eq(entry.browser_cookie.as_bytes())
+            .into();
+        let csrf_ok: bool = csrf_token
+            .as_bytes()
+            .ct_eq(entry.csrf_token.as_bytes())
+            .into();
+        if !cookie_ok || !csrf_ok {
+            return Err((403, "Session or CSRF validation failed".into()));
+        }
+        if entry.public.expires_at <= Utc::now() {
+            map.remove(approval_id);
+            return Err((410, "Authorization request expired".into()));
+        }
+        if !matches!(entry.decision, ApprovalOutcome::Pending) {
+            return Err((409, "Authorization request already resolved".into()));
+        }
+
+        entry.decision = ApprovalOutcome::Denied;
+
+        let mut url = Url::parse(&entry.public.redirect_uri)
+            .map_err(|e| (500, format!("Failed to construct redirect URL: {e}")))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("error", "access_denied");
+            qp.append_pair("error_description", "User denied authorization");
+            if let Some(ref st) = entry.state {
+                qp.append_pair("state", st);
+            }
+        }
+        Ok(url.to_string())
+    }
+
+    /// Optional master passphrase verification on web confirmation (off by default, locks globally after 5 failures).
     pub fn approve_oauth_by_passphrase(
         &self,
         approval_id: &str,
         cookie_value: &str,
         csrf_token: &str,
         passphrase_input: &str,
+        granted_scopes: Option<Vec<String>>,
     ) -> std::result::Result<String, (u16, String)> {
         let (enabled, hash_opt) = {
             let cfg = self.config.read().expect("config poisoned");
             (cfg.passphrase_channel_enabled, cfg.passphrase_hash.clone())
         };
         if !enabled {
-            return Err((403, "Passphrase fallback is disabled; confirm using the pairing code in Workport Desktop".into()));
+            return Err((403, "Master passphrase protection is disabled".into()));
         }
         let Some(encoded_hash) = hash_opt else {
             return Err((403, "Master passphrase is not configured".into()));
@@ -709,13 +683,11 @@ impl AuthManager {
             let mut guard = self.passphrase_guard.lock().expect("guard poisoned");
             guard.reset();
         }
-        let scopes = entry.public.requested_scopes.clone();
+        let final_scopes = resolve_granted_scopes(&entry.public.requested_scopes, granted_scopes)?;
         let redirect_url = self
-            .issue_auth_code_for_entry(entry, scopes)
+            .issue_auth_code_for_entry(entry, final_scopes)
             .map_err(|e| (500, e))?;
-        entry.decision = ApprovalOutcome::Approved {
-            redirect_url: redirect_url.clone(),
-        };
+        entry.decision = ApprovalOutcome::Approved;
         Ok(redirect_url)
     }
 
@@ -936,6 +908,26 @@ pub fn sanitize_scopes(input: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn resolve_granted_scopes(
+    requested_scopes: &[String],
+    granted_scopes: Option<Vec<String>>,
+) -> std::result::Result<Vec<String>, (u16, String)> {
+    let scopes = match granted_scopes {
+        Some(raw) => {
+            let valid = sanitize_scopes(&raw);
+            valid
+                .into_iter()
+                .filter(|s| requested_scopes.contains(s))
+                .collect::<Vec<_>>()
+        }
+        None => requested_scopes.to_vec(),
+    };
+    if scopes.is_empty() {
+        return Err((400, "At least one valid scope must be granted".into()));
+    }
+    Ok(scopes)
 }
 
 pub fn validate_redirect_uri(uri: &str) -> std::result::Result<(), String> {

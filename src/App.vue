@@ -10,7 +10,6 @@ import {
   type CreatedBearerToken,
 } from './types/workport'
 import { buildSkillMarkdown } from './utils/clientPromptTemplates'
-import OAuthApprovalModal from './components/OAuthApprovalModal.vue'
 import ToolApprovalModal from './components/ToolApprovalModal.vue'
 import AutoModeConfirmModal from './components/AutoModeConfirmModal.vue'
 import RulesEditorCard from './components/RulesEditorCard.vue'
@@ -36,7 +35,6 @@ const {
   rulesConfig,
   bearerTokens,
   oauthClients,
-  pendingOAuthApprovals,
   pendingToolApprovals,
   bgProcesses,
   memories,
@@ -54,8 +52,6 @@ const {
   createToken,
   revokeToken,
   revokeOAuthClient,
-  approveOAuth,
-  rejectOAuth,
   resolveToolApproval,
   refreshProcesses,
   readProcessLogs,
@@ -94,7 +90,6 @@ const auditStatusFilter = ref<'all' | 'success' | 'failed'>('all')
 // Modals and banners state
 const showAutoModeModal = ref(false)
 const integrityWarningDismissed = ref(false)
-const oauthModalRef = ref<InstanceType<typeof OAuthApprovalModal> | null>(null)
 
 watch(
   () => snapshot.value.config,
@@ -146,14 +141,9 @@ const hasBroadPathWarning = computed(() =>
   snapshot.value.config.allowed_paths.some((p) => isBroadPath(p)),
 )
 
-const totalPendingCount = computed(
-  () => pendingOAuthApprovals.value.length + pendingToolApprovals.value.length,
-)
+const totalPendingCount = computed(() => pendingToolApprovals.value.length)
 
-const activeOAuthApproval = computed(() => pendingOAuthApprovals.value[0] ?? null)
-const activeToolApproval = computed(() =>
-  activeOAuthApproval.value ? null : (pendingToolApprovals.value[0] ?? null),
-)
+const activeToolApproval = computed(() => pendingToolApprovals.value[0] ?? null)
 
 const runningProcessCount = computed(() =>
   bgProcesses.value.length > 0
@@ -557,24 +547,6 @@ async function handleUnlockPassphrase() {
 async function handleRefreshAuditLogs() {
   await refreshAll()
   showToast('Audit logs refreshed', 'info')
-}
-
-async function handleApproveOAuth(payload: {
-  approvalId: string
-  pairingCode: string
-  grantedScopes: string[]
-}) {
-  const err = await approveOAuth(payload.approvalId, payload.pairingCode, payload.grantedScopes)
-  if (err) {
-    oauthModalRef.value?.setError(err)
-  } else {
-    showToast('OAuth 2.1 client authorized', 'success')
-  }
-}
-
-async function handleRejectOAuth(approvalId: string) {
-  await rejectOAuth(approvalId)
-  showToast('OAuth authorization request rejected', 'warning')
 }
 
 async function handleResolveTool(payload: { approvalId: string; decision: ApprovalDecision }) {
@@ -1466,7 +1438,7 @@ function toastStyleClass(type: string): string {
                 OAuth 2.1 Clients
               </h2>
               <p class="text-xs text-zinc-500 mt-0.5">
-                Remote clients authorized via pairing code.
+                Remote clients authorized via browser OAuth confirmation.
               </p>
             </div>
 
@@ -1520,10 +1492,10 @@ function toastStyleClass(type: string): string {
               <div>
                 <h2 class="text-sm font-semibold text-zinc-900 flex items-center gap-2">
                   <span class="w-1.5 h-4 rounded-full bg-zinc-900" />
-                  Passphrase Fallback
+                  Browser OAuth Passphrase
                 </h2>
                 <p class="text-xs text-zinc-500 mt-0.5">
-                  Confirm OAuth in the browser with a passphrase when away from this machine.
+                  Optional: require a master passphrase when confirming OAuth in the browser.
                 </p>
               </div>
               <label class="inline-flex items-center gap-2.5 cursor-pointer select-none">
@@ -1933,19 +1905,9 @@ function toastStyleClass(type: string): string {
       </section>
     </div>
 
-    <!-- Global OAuth Pairing Approval Modal (Highest Priority) -->
-    <OAuthApprovalModal
-      v-if="activeOAuthApproval"
-      ref="oauthModalRef"
-      :approval="activeOAuthApproval"
-      :queue-total="totalPendingCount"
-      @approve="handleApproveOAuth"
-      @reject="handleRejectOAuth"
-    />
-
     <!-- Global Live Tool Approval Modal -->
     <ToolApprovalModal
-      v-else-if="activeToolApproval"
+      v-if="activeToolApproval"
       :approval="activeToolApproval"
       :queue-total="totalPendingCount"
       @resolve="handleResolveTool"
