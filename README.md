@@ -29,6 +29,7 @@
 ## Integration Guides
 
 - [Gemini Integration Guide](docs/guides/gemini.md) — Connect Gemini (Web / App) to your local dev environment via OAuth 2.1.
+- [ChatGPT Integration Guide](docs/guides/chatgpt.md) — Connect ChatGPT (Web / App) to your local dev environment via OAuth 2.1.
 - More client guides coming soon (PRs welcome).
 
 ---
