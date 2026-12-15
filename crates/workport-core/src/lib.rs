@@ -23,8 +23,8 @@ pub use error::{Result, WorkportError};
 pub use memory::{MemoryDocument, MemoryMeta};
 pub use process::{BackgroundProcessInfo, CommandOutput, ProcessLogLine, ProcessLogsResult, ProcessManager};
 pub use secret::{
-    InMemorySecretProvider, KeyringSecretProvider, SecretProvider, hmac_sha256_hex,
-    verify_hmac_sha256_hex,
+    FileSecretProvider, InMemorySecretProvider, KeyringSecretProvider, SecretProvider,
+    hmac_sha256_hex, verify_hmac_sha256_hex,
 };
 pub use security::{
     ApprovalDecision, PathGuard, PendingToolApproval, PolicyContext, PolicyDecision,

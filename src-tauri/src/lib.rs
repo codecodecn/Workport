@@ -10,7 +10,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
 use workport_core::{
     AppConfig, ApprovalDecision, AuditLogEntry, AuthManager, BackgroundProcessInfo,
-    BearerTokenRecord, CreatedBearerToken, Database, InMemorySecretProvider,
+    BearerTokenRecord, CreatedBearerToken, Database, FileSecretProvider, InMemorySecretProvider,
     KeyringSecretProvider, McpServerHandle, MemoryDocument, MemoryMeta, OAuthClientRecord,
     PassphraseGuardStatus, PendingToolApproval, ProcessLogsResult,
     ProcessManager, RulesConfig, SecretProvider, SecurityMode, ToolApprovalQueue, WorkportPaths,
@@ -49,22 +49,35 @@ impl DesktopState {
         paths.ensure_dirs().map_err(|e| e.to_string())?;
 
         let mut warnings: Vec<String> = Vec::new();
-        let provider: Arc<dyn SecretProvider> = {
-            let keyring = KeyringSecretProvider::default();
-            match keyring.get_or_create_hmac_key() {
-                Ok(_) => Arc::new(keyring),
+        let (provider, hmac_key): (Arc<dyn SecretProvider>, [u8; 32]) = {
+            // Always use the OS Keychain by default across both debug (source) and release builds
+            // so ~/.workport config/rules/tokens share a single HMAC master key without conflict.
+            let use_file_secret =
+                std::env::var("WORKPORT_USE_FILE_SECRET").as_deref() == Ok("1");
+
+            let primary: Arc<dyn SecretProvider> = if use_file_secret {
+                Arc::new(FileSecretProvider::new(paths.root.join("dev-hmac.key")))
+            } else {
+                Arc::new(KeyringSecretProvider::default())
+            };
+
+            match primary.get_or_create_hmac_key() {
+                Ok(key) => (primary, key),
                 Err(err) => {
-                    warn!("OS keyring unavailable; falling back to ephemeral in-memory key: {err}");
+                    warn!("Secret provider unavailable; falling back to ephemeral in-memory key: {err}");
                     warnings.push(format!(
                         "OS keyring unavailable; using ephemeral in-memory key for config and tokens: {err}"
                     ));
-                    Arc::new(InMemorySecretProvider::random())
+                    let fallback = InMemorySecretProvider::random();
+                    let key = fallback
+                        .get_or_create_hmac_key()
+                        .expect("in-memory secret provider never fails");
+                    (Arc::new(fallback), key)
                 }
             }
         };
 
         let storage = WorkportStorage::new(paths.clone(), provider).map_err(|e| e.to_string())?;
-        let hmac_key = storage.hmac_key().map_err(|e| e.to_string())?;
         let db = Arc::new(Database::open(&paths.db_file).map_err(|e| e.to_string())?);
 
         let config_val = match storage.load_or_init_config() {
