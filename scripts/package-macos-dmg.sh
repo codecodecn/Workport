@@ -55,6 +55,14 @@ else
   unset APPLE_SIGNING_IDENTITY || true
 fi
 
+# Unset empty Apple notarization env vars (e.g. unset GitHub Actions secrets)
+# so Tauri bundler selects the configured notarization method cleanly.
+for var in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH; do
+  if [[ -z "${!var:-}" ]]; then
+    unset "$var"
+  fi
+done
+
 BUNDLE_DIR="$ROOT_DIR/target/$TARGET/release/bundle"
 # Clean stale DMGs for this target so we always pick up the freshly built one
 rm -rf "$BUNDLE_DIR/dmg"
