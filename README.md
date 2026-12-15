@@ -63,15 +63,6 @@ make dmg
 # make dmg APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)"
 ```
 
-### Automated Releases (GitHub Actions)
-Pushing a version tag matching `v*.*.*` (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build macOS DMGs (`aarch64-apple-darwin` & `x86_64-apple-darwin`), generate `SHA256SUMS.txt`, and publish them to GitHub Releases.
-
-To enable Developer ID signing (and optional Apple notarization) in CI, configure these repository secrets:
-- `APPLE_CERTIFICATE`: Base64-encoded `.p12` Developer ID Application certificate (`base64 -i cert.p12 | pbcopy`)
-- `APPLE_CERTIFICATE_PASSWORD`: Password for the `.p12` certificate
-- `APPLE_SIGNING_IDENTITY`: *(Optional)* Signing identity name (auto-detected from the imported certificate if omitted)
-- *(Optional Notarization)* `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` (or `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_PRIVATE_KEY` base64-encoded `.p8`)
-
 ---
 
 ## Network & Setup Overview
