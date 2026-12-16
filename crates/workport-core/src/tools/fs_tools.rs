@@ -468,6 +468,7 @@ pub fn execute_edit_file(args: &Value, guard: &PathGuard) -> Result<Value, Strin
     let mut raw_bytes = Vec::new();
     file.read_to_end(&mut raw_bytes)
         .map_err(|e| format!("Failed to read file: {e}"))?;
+    drop(file);
 
     let original_raw = String::from_utf8(raw_bytes)
         .map_err(|_| "File is not valid UTF-8 text; cannot use edit_file".to_string())?;

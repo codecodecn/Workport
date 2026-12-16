@@ -494,6 +494,7 @@ fn default_unix_shell() -> String {
 
 /// Load user login shell environment variables once at startup (avoids slow nvm/conda init per command).
 fn load_login_shell_env() -> HashMap<String, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut base: HashMap<String, String> = std::env::vars().collect();
 
     #[cfg(unix)]
