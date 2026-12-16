@@ -261,7 +261,7 @@ jobs:
 
       - name: Build and package Windows installers
         shell: pwsh
-        run: .\scripts\package-windows.ps1 -Target x86_64-pc-windows-msvc -Bundles nsis,msi
+        run: .\scripts\package-windows.ps1 -Target x86_64-pc-windows-msvc -Bundles "nsis,msi"
 
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4

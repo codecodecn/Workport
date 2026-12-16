@@ -20,9 +20,14 @@ if ([string]::IsNullOrWhiteSpace($Bundles)) {
     $Bundles = "nsis,msi"
 }
 
+$BundleList = @($Bundles -split '[,\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($BundleList.Count -eq 0) {
+    throw "No valid bundles specified."
+}
+
 Write-Host "==> Packaging Workport for Windows"
 Write-Host "    Target:  $Target"
-Write-Host "    Bundles: $Bundles"
+Write-Host "    Bundles: $($BundleList -join ',')"
 
 $BundleDir = Join-Path $RootDir "target\$Target\release\bundle"
 foreach ($sub in @("nsis", "msi")) {
@@ -32,7 +37,7 @@ foreach ($sub in @("nsis", "msi")) {
     }
 }
 
-& pnpm tauri build --bundles $Bundles --target $Target
+& pnpm tauri build --bundles @BundleList --target $Target
 if ($LASTEXITCODE -ne 0) {
     throw "pnpm tauri build failed with exit code $LASTEXITCODE"
 }
