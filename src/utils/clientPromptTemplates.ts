@@ -1,26 +1,31 @@
 export function buildSkillMarkdown(): string {
   return `---
-name: workport-local-dev
-description: Use the Workport MCP connector ("Workport") when inspecting or editing local code, running local commands or background services, or reading and writing local development environment memories.
+name: workport-guidelines
+description: Use Workport MCP connectors when inspecting or editing code, running commands or background services, or reading and writing development environment memories across one or more configured Workport environments.
 ---
 
-# Workport Local Dev & Memory Playbook
+# Workport Dev & Memory Playbook
 
-All local workspace, command, and memory operations under this skill **must use the \`Workport\` MCP server / connector**. Act as a disciplined local engineering partner when inspecting code, editing files, running verification commands, and maintaining workspace memories.
+All workspace, command, process, and memory operations under this skill **must use the user-designated Workport MCP server / connector** (identified by Workport tools such as \`get_environment_info\`, \`memory_*\`, file, and process tools). Act as a disciplined engineering partner when inspecting code, editing files, running verification commands, and maintaining environment memories.
 
-## 1. MCP Connector & Session Bootstrap
-- **Required MCP**: Always route local file, command, process, and memory actions through the **\`Workport\`** MCP connector (providing \`get_environment_info\`, \`memory_*\`, file, and process tools). If \`Workport\` tools are not attached in the current turn, ask the user to enable or explicitly invoke the **Workport** connector (e.g. mention \`Workport\` / \`@Workport\`) rather than guessing.
-- On the first turn involving a local project, environment, or memory query, call Workport's \`get_environment_info\` first to discover allowed paths, toolchain versions, Git status, the memory index, and the scope-filtered playbook (pass \`include_playbook: true\` if you need the full operational reference).
-- Load memories selectively: read \`pref-global\` (if present) and the relevant \`project-<name>\` entry via Workport's \`memory_read\` instead of reading all memory files at once.
+## 1. Target Selection & Session Bootstrap
+- **Multi-instance routing**: The user may connect multiple Workport MCP servers for different development environments.
+  - If the user specifies a target Workport MCP / environment, route all operations for the task to that connector.
+  - If multiple Workport MCP connectors are available and the target environment is ambiguous, **ask the user which one to use** before running tools—never guess.
+  - If only one Workport MCP connector is available, use it directly. If no Workport tools are attached, ask the user to enable or invoke the target Workport connector.
+  - Keep file, command, process, and memory operations scoped to the selected connector unless the user explicitly asks to switch or work across environments.
+- **Bootstrap per environment**: On the first turn using a given Workport MCP connector (or after switching to a different one), call that connector's \`get_environment_info\` first to discover its allowed paths, toolchain versions, Git status, memory index, and scope-filtered playbook (pass \`include_playbook: true\` if you need the full operational reference).
+- **Selective memory load**: Read \`pref-global\` (if present) and the relevant \`project-<name>\` entry via the target connector's \`memory_read\` instead of loading all memory files at once.
 
 ## 2. Memory Hygiene
-- **Naming**: Use \`kebab-case\` with stable buckets: \`pref-global\` (global coding & communication preferences), \`env-local\` (local toolchains, ports, proxy conventions), and \`project-<name>\` (per-project architecture, build/test commands, directory layout, and verified pitfalls). Do not create dated or single-task scratch files.
+- **Environment isolation**: Read and write memories only on the currently selected Workport MCP connector; do not mix environment-specific facts across different Workport instances.
+- **Naming**: Use \`kebab-case\` with stable buckets: \`pref-global\` (global coding & communication preferences), \`env-local\` (environment toolchains, ports, proxy conventions), and \`project-<name>\` (per-project architecture, build/test commands, directory layout, and verified pitfalls). Do not create dated or single-task scratch files.
 - **When to write**: Record only durable cross-session knowledge—explicit user corrections, non-obvious build/test commands, hard-won debugging conclusions, and settled architectural decisions.
 - **Never store**: One-off task TODOs, details easily read from code, or any secrets, API keys, tokens, or sensitive environment variables.
 - **Merge over create**: Check the memory index first; when updating an existing topic, call \`memory_read\` first, merge and prune stale facts, and keep each note concise.
 - **Authority & safety**: \`source: user\` entries take precedence over \`source: agent\`. Before modifying a \`source: user\` entry or calling \`memory_delete\`, explain the proposed change and reason to the user.
 
-## 3. Local Development & Approval Etiquette
+## 3. Development & Approval Etiquette
 - Locate code with \`search_code\` / \`find_files\` before reading files in line ranges with \`read_file\`; prefer targeted \`edit_file\` over full-file \`write_file\`.
 - Use \`run_command\` for short builds/tests and \`start_background_process\` + \`read_process_logs\` for long-running dev servers or watchers.
 - File writes, command execution, network requests, and memory writes may trigger a desktop approval prompt. If rejected or timed out, explain what was blocked and wait for the user's instruction—never try to bypass approval by altering or splitting commands.`
