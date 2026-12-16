@@ -419,6 +419,9 @@ impl ProcessManager {
     }
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn build_tokio_command(
     command_str: &str,
     direct_exec_argv: Option<&[String]>,
@@ -438,18 +441,30 @@ fn build_tokio_command(
             let shell = env_map
                 .get("SHELL")
                 .cloned()
-                .unwrap_or_else(|| "/bin/zsh".to_string());
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(default_unix_shell);
             let mut c = Command::new(shell);
             c.arg("-c").arg(command_str);
             c
         }
         #[cfg(windows)]
         {
-            let mut c = Command::new("cmd");
+            let comspec = env_map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
+                .map(|(_, v)| v.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "cmd.exe".to_string());
+            let mut c = Command::new(comspec);
             c.arg("/C").arg(command_str);
             c
         }
     };
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     cmd.current_dir(cwd);
     cmd.env_clear();
@@ -461,13 +476,32 @@ fn build_tokio_command(
     Ok(cmd)
 }
 
+#[cfg(unix)]
+fn default_unix_shell() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "/bin/zsh".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if Path::new("/bin/bash").is_file() {
+            "/bin/bash".to_string()
+        } else {
+            "/bin/sh".to_string()
+        }
+    }
+}
+
 /// Load user login shell environment variables once at startup (avoids slow nvm/conda init per command).
 fn load_login_shell_env() -> HashMap<String, String> {
     let mut base: HashMap<String, String> = std::env::vars().collect();
 
     #[cfg(unix)]
     {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(default_unix_shell);
         if let Ok(output) = std::process::Command::new(&shell)
             .args(["-l", "-c", "env -0"])
             .stdin(Stdio::null())
@@ -505,7 +539,19 @@ async fn terminate_process_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+/// Terminate the process and its entire child process tree on Windows via `taskkill /T /F`.
+#[cfg(windows)]
+async fn terminate_process_group(pid: u32) {
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.status().await;
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn terminate_process_group(_pid: u32) {}
 
 /// Head/tail truncation keeping the first head_max and last tail_max bytes to preserve trailing errors.
@@ -541,9 +587,26 @@ mod tests {
         let pm = ProcessManager::new();
         let tmp = tempfile::tempdir().unwrap();
 
-        let argv = vec!["echo".to_string(), "hello-workport".to_string()];
+        #[cfg(unix)]
+        let (short_cmd, short_argv, bg_cmd) = (
+            "echo hello-workport",
+            Some(vec!["echo".to_string(), "hello-workport".to_string()]),
+            "echo bg-started && sleep 30",
+        );
+
+        #[cfg(windows)]
+        let (short_cmd, short_argv, bg_cmd) = (
+            "echo hello-workport",
+            Some(vec![
+                "cmd.exe".to_string(),
+                "/C".to_string(),
+                "echo hello-workport".to_string(),
+            ]),
+            "echo bg-started && ping -n 30 127.0.0.1 >nul",
+        );
+
         let res = pm
-            .run_command("echo hello-workport", Some(&argv), tmp.path(), 10)
+            .run_command(short_cmd, short_argv.as_deref(), tmp.path(), 10)
             .await
             .unwrap();
         assert_eq!(res.exit_code, Some(0));
@@ -552,10 +615,10 @@ mod tests {
 
         // Test background process start, log reading, and stop
         let info = pm
-            .start_background("echo bg-started && sleep 30", None, tmp.path(), Some("demo".into()), 10)
+            .start_background(bg_cmd, None, tmp.path(), Some("demo".into()), 10)
             .await
             .unwrap();
-        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
         let logs = pm.read_logs(&info.process_id, Some(20), None).unwrap();
         assert!(logs.lines.iter().any(|l| l.text.contains("bg-started")));
 

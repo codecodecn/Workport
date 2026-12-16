@@ -920,7 +920,14 @@ fn build_dynamic_playbook(identity: &AuthIdentity, detailed: bool) -> Value {
 }
 
 fn probe_version(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -934,24 +941,34 @@ fn probe_version(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn probe_git_info(dir: &Path) -> Option<Value> {
-    let branch_out = Command::new("git")
+    let mut branch_cmd = Command::new("git");
+    branch_cmd
         .arg("-C")
         .arg(dir)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
+        .args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        branch_cmd.creation_flags(0x0800_0000);
+    }
+    let branch_out = branch_cmd.output().ok()?;
     if !branch_out.status.success() {
         return None;
     }
     let branch = String::from_utf8_lossy(&branch_out.stdout)
         .trim()
         .to_string();
-    let status_out = Command::new("git")
+    let mut status_cmd = Command::new("git");
+    status_cmd
         .arg("-C")
         .arg(dir)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()?;
+        .args(["status", "--porcelain"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        status_cmd.creation_flags(0x0800_0000);
+    }
+    let status_out = status_cmd.output().ok()?;
     let dirty_files = if status_out.status.success() {
         String::from_utf8_lossy(&status_out.stdout).lines().count()
     } else {

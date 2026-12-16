@@ -43,7 +43,27 @@
 ### Requirements
 - Rust >= 1.85 (Edition 2024)
 - Node.js >= 20 & `pnpm`
-- macOS >= 11.0 (Phase 1 target; architecture natively supports Windows / Ubuntu)
+- Supported Desktop Platforms:
+  - **macOS** >= 11.0 (Apple Silicon & Intel)
+  - **Windows** 10 / 11 (x64, WebView2 Runtime)
+  - **Ubuntu** 22.04 / 24.04 (x64, GTK3 / WebKitGTK 4.1)
+
+#### Ubuntu Build Dependencies
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev \
+  libayatana-appindicator3-dev \
+  librsvg2-dev \
+  patchelf \
+  libssl-dev \
+  libxdo-dev \
+  libsecret-1-dev \
+  build-essential \
+  curl \
+  wget \
+  file
+```
 
 ### Development
 ```bash
@@ -58,7 +78,9 @@ cargo check --workspace
 pnpm build
 ```
 
-### Bundling & Signing macOS DMG (`.app` / `.dmg`)
+### Bundling & Packaging
+
+#### macOS (`.app` / `.dmg`)
 ```bash
 # Build and sign .app + drag-to-Applications .dmg with your local Developer ID certificate
 make dmg
@@ -67,6 +89,26 @@ make dmg
 # make dmg TARGET=universal-apple-darwin
 # make dmg APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)"
 ```
+
+#### Windows (`.exe` NSIS / `.msi`)
+```powershell
+# Run in PowerShell on Windows 10/11
+.\scripts\package-windows.ps1
+
+# Optional overrides:
+# .\scripts\package-windows.ps1 -Target x86_64-pc-windows-msvc -Bundles nsis
+```
+
+#### Ubuntu / Linux (`.deb` / `.AppImage`)
+```bash
+# Run on Ubuntu 22.04 / 24.04 (builds both .deb and .AppImage)
+make ubuntu
+
+# Build .deb only:
+make deb
+```
+
+> Tagging a release (`vX.Y.Z`) automatically builds macOS (`.dmg`), Windows (`.exe`, `.msi`), and Ubuntu (`.deb`, `.AppImage`) installers via GitHub Actions and publishes them with `SHA256SUMS.txt`.
 
 ---
 

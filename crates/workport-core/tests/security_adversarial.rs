@@ -187,7 +187,15 @@ fn shell_metachars_and_path_hijack_downgraded_to_ask() {
 
     // 2. PATH hijack guard: executable inside writable allowed dir proj/bin must downgrade to Ask
     let mut hijack_env = HashMap::new();
-    hijack_env.insert("PATH".into(), format!("{}:/usr/bin:/bin", fake_bin.display()));
+    let joined_path = std::env::join_paths([
+        fake_bin.as_path(),
+        std::path::Path::new("/usr/bin"),
+        std::path::Path::new("/bin"),
+    ])
+    .unwrap()
+    .to_string_lossy()
+    .into_owned();
+    hijack_env.insert("PATH".into(), joined_path);
     let ctx_hijack = PolicyContext {
         tool_name: "run_command".into(),
         target_path: Some(workspace.clone()),

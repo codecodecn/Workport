@@ -279,12 +279,27 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
             return h.to_path_buf();
         }
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         if let Some(h) = home {
             return h.join(rest);
         }
     }
     PathBuf::from(raw)
+}
+
+/// Strip Windows verbatim prefix (`\\?\` or `\\?\UNC\`) so canonicalized and lexical paths match consistently.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 pub fn lexical_normalize(path: &Path) -> PathBuf {
@@ -311,7 +326,8 @@ fn normalize_component(s: &str, case_insensitive: bool) -> String {
 }
 
 fn normalize_for_glob(path: &Path, case_insensitive: bool) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let cleaned = strip_verbatim_prefix(path);
+    let raw = cleaned.to_string_lossy().replace('\\', "/");
     let nfc: String = raw.nfc().collect();
     if case_insensitive {
         nfc.to_lowercase()
@@ -322,11 +338,13 @@ fn normalize_for_glob(path: &Path, case_insensitive: bool) -> String {
 
 /// Component-level starts_with with case-insensitivity and Unicode NFC normalization on macOS/Windows.
 pub fn path_starts_with_normalized(path: &Path, prefix: &Path, case_insensitive: bool) -> bool {
-    let path_comps: Vec<String> = path
+    let clean_path = strip_verbatim_prefix(path);
+    let clean_prefix = strip_verbatim_prefix(prefix);
+    let path_comps: Vec<String> = clean_path
         .components()
         .map(|c| normalize_component(&c.as_os_str().to_string_lossy(), case_insensitive))
         .collect();
-    let prefix_comps: Vec<String> = prefix
+    let prefix_comps: Vec<String> = clean_prefix
         .components()
         .map(|c| normalize_component(&c.as_os_str().to_string_lossy(), case_insensitive))
         .collect();
@@ -358,7 +376,9 @@ fn compile_path_globs(
                 .trim_end_matches("/*")
                 .to_string();
             let concrete = PathBuf::from(&concrete_str);
-            let canon = fs::canonicalize(&concrete).unwrap_or_else(|_| lexical_normalize(&concrete));
+            let canon = strip_verbatim_prefix(
+                &fs::canonicalize(&concrete).unwrap_or_else(|_| lexical_normalize(&concrete)),
+            );
             concrete_paths.push(canon.clone());
             // Rebuild /** pattern using canonicalized base (handles macOS /var -> /private/var)
             if raw.ends_with("/**") {

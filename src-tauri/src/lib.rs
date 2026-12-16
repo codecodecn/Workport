@@ -573,6 +573,10 @@ fn list_recent_audit_logs(
 }
 
 fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -648,11 +652,28 @@ fn mcp_endpoint_for_copy(cfg: &AppConfig) -> String {
 }
 
 fn copy_text_to_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
     #[cfg(target_os = "macos")]
     {
-        use std::io::Write;
-        if let Ok(mut child) = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
+        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(mut child) = Command::new("clip")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
         {
             if let Some(mut stdin) = child.stdin.take() {
@@ -661,9 +682,30 @@ fn copy_text_to_clipboard(text: &str) {
             let _ = child.wait();
         }
     }
-    #[cfg(not(target_os = "macos"))]
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = text;
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        for (prog, args) in candidates {
+            if let Ok(mut child) = Command::new(prog)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().map(|s| s.success()).unwrap_or(false) {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -865,11 +907,15 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         });
 
-    let tray_icon = tauri::include_image!("icons/tray-icon.png");
-    builder = builder.icon(tray_icon);
     #[cfg(target_os = "macos")]
     {
-        builder = builder.icon_as_template(true);
+        let tray_icon = tauri::include_image!("icons/tray-icon.png");
+        builder = builder.icon(tray_icon).icon_as_template(true);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let tray_icon = tauri::include_image!("icons/32x32.png");
+        builder = builder.icon(tray_icon);
     }
 
     builder.build(app)?;
@@ -951,6 +997,12 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.hide();
                 api.prevent_close();
+                #[cfg(target_os = "macos")]
+                if window.label() == "main" {
+                    let _ = window
+                        .app_handle()
+                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -985,6 +1037,18 @@ pub fn run() {
             delete_memory,
             list_recent_audit_logs,
         ])
-        .run(tauri::generate_context!())
-        .expect("Failed to start Workport Tauri application");
+        .build(tauri::generate_context!())
+        .expect("Failed to build Workport Tauri application")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = event
+            {
+                show_main_window(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }

@@ -119,22 +119,54 @@ fn resolve_executable_in_path(
     let prog_path = Path::new(program);
     if prog_path.components().count() > 1 {
         let is_rel = !prog_path.is_absolute();
-        if prog_path.is_file() {
-            return Some((prog_path.to_path_buf(), is_rel));
+        if let Some(found) = find_executable_candidate(prog_path, env_map) {
+            return Some((found, is_rel));
         }
         return None;
     }
 
-    let path_var = env_map
-        .get("PATH")
-        .cloned()
-        .or_else(|| std::env::var("PATH").ok())?;
+    let path_var = lookup_env_var(env_map, "PATH")?;
 
     for entry in std::env::split_paths(&path_var) {
         let is_rel = entry.as_os_str().is_empty() || !entry.is_absolute();
         let candidate = entry.join(program);
-        if candidate.is_file() {
-            return Some((candidate, is_rel));
+        if let Some(found) = find_executable_candidate(&candidate, env_map) {
+            return Some((found, is_rel));
+        }
+    }
+    None
+}
+
+fn lookup_env_var(env_map: &HashMap<String, String>, key: &str) -> Option<String> {
+    if let Some(v) = env_map.get(key) {
+        return Some(v.clone());
+    }
+    #[cfg(windows)]
+    if let Some((_, v)) = env_map.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        return Some(v.clone());
+    }
+    std::env::var(key).ok()
+}
+
+fn find_executable_candidate(
+    candidate: &Path,
+    #[allow(unused_variables)] env_map: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        if candidate.extension().is_none() {
+            let pathext = lookup_env_var(env_map, "PATHEXT")
+                .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+            let base = candidate.as_os_str().to_string_lossy();
+            for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+                let with_ext = PathBuf::from(format!("{base}{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
         }
     }
     None
@@ -241,10 +273,14 @@ pub fn evaluate_policy(
             let Some(ref target) = ctx.target_path else {
                 continue;
             };
-            let matched = GlobBuilder::new(glob_str)
+            let norm_glob = glob_str.replace('\\', "/");
+            let norm_target = crate::security::path::strip_verbatim_prefix(target)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let matched = GlobBuilder::new(&norm_glob)
                 .case_insensitive(cfg!(any(target_os = "macos", target_os = "windows")))
                 .build()
-                .map(|g| g.compile_matcher().is_match(target))
+                .map(|g| g.compile_matcher().is_match(&norm_target))
                 .unwrap_or(false);
             if !matched {
                 continue;
