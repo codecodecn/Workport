@@ -50,23 +50,42 @@ impl DesktopState {
 
         let mut warnings: Vec<String> = Vec::new();
         let (provider, hmac_key): (Arc<dyn SecretProvider>, [u8; 32]) = {
-            // Always use the OS Keychain by default across both debug (source) and release builds
-            // so ~/.workport config/rules/tokens share a single HMAC master key without conflict.
-            let use_file_secret =
-                std::env::var("WORKPORT_USE_FILE_SECRET").as_deref() == Ok("1");
+            // Default to a 0600 file-backed HMAC key (~/.workport/master.key) so unsigned / ad-hoc
+            // and recompiled binaries do not trigger repeated macOS Keychain ACL prompts.
+            // Opt in to OS Keychain explicitly via WORKPORT_USE_KEYCHAIN=1.
+            let use_keychain =
+                std::env::var("WORKPORT_USE_KEYCHAIN").as_deref() == Ok("1");
 
-            let primary: Arc<dyn SecretProvider> = if use_file_secret {
-                Arc::new(FileSecretProvider::new(paths.root.join("dev-hmac.key")))
+            let resolved: Result<(Arc<dyn SecretProvider>, [u8; 32]), _> = if use_keychain {
+                let keyring = Arc::new(KeyringSecretProvider::default());
+                keyring
+                    .get_or_create_hmac_key()
+                    .map(|key| (keyring as Arc<dyn SecretProvider>, key))
             } else {
-                Arc::new(KeyringSecretProvider::default())
+                let file_provider = Arc::new(FileSecretProvider::new(&paths.master_key_file));
+                let legacy_dev_key = paths.root.join("dev-hmac.key");
+                let has_existing_state = paths.has_existing_state();
+                file_provider
+                    .load_or_migrate_hmac_key(
+                        Some(&legacy_dev_key),
+                        has_existing_state,
+                        || {
+                            info!(
+                                "Migrating legacy HMAC master key from OS Keychain to {}",
+                                paths.master_key_file.display()
+                            );
+                            KeyringSecretProvider::default().try_get_existing_key()
+                        },
+                    )
+                    .map(|key| (file_provider as Arc<dyn SecretProvider>, key))
             };
 
-            match primary.get_or_create_hmac_key() {
-                Ok(key) => (primary, key),
+            match resolved {
+                Ok(pair) => pair,
                 Err(err) => {
                     warn!("Secret provider unavailable; falling back to ephemeral in-memory key: {err}");
                     warnings.push(format!(
-                        "OS keyring unavailable; using ephemeral in-memory key for config and tokens: {err}"
+                        "Master key unavailable; using ephemeral in-memory key for config and tokens: {err}"
                     ));
                     let fallback = InMemorySecretProvider::random();
                     let key = fallback
@@ -565,10 +584,11 @@ fn delete_memory(state: State<'_, DesktopState>, name: String) -> Result<(), Str
 fn list_recent_audit_logs(
     state: State<'_, DesktopState>,
     limit: Option<i64>,
+    before_id: Option<i64>,
 ) -> Result<Vec<AuditLogEntry>, String> {
     state
         .db
-        .list_recent_audit_logs(limit.unwrap_or(50))
+        .list_audit_logs_page(limit.unwrap_or(50), before_id)
         .map_err(|e| e.to_string())
 }
 

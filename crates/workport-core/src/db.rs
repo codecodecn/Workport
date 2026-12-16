@@ -407,12 +407,16 @@ impl Database {
     }
 
     pub fn list_recent_audit_logs(&self, limit: i64) -> Result<Vec<AuditLogEntry>> {
+        self.list_audit_logs_page(limit, None)
+    }
+
+    pub fn list_audit_logs_page(
+        &self,
+        limit: i64,
+        before_id: Option<i64>,
+    ) -> Result<Vec<AuditLogEntry>> {
         let conn = self.conn.lock().expect("SQLite mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms
-             FROM audit_logs ORDER BY id DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit], |row| {
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AuditLogEntry> {
             let ts: String = row.get(1)?;
             Ok(AuditLogEntry {
                 id: row.get(0)?,
@@ -426,10 +430,27 @@ impl Database {
                 status: row.get(8)?,
                 duration_ms: row.get(9)?,
             })
-        })?;
+        };
+
         let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
+        if let Some(cursor) = before_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms
+                 FROM audit_logs WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![cursor, limit], map_row)?;
+            for item in rows {
+                out.push(item?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms
+                 FROM audit_logs ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_row)?;
+            for item in rows {
+                out.push(item?);
+            }
         }
         Ok(out)
     }

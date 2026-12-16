@@ -64,6 +64,8 @@ export function useWorkport() {
   const bgProcesses = ref<BackgroundProcessInfo[]>([])
   const memories = ref<MemoryMeta[]>([])
   const auditLogs = ref<AuditLogEntry[]>([])
+  const auditHasMore = ref(false)
+  const AUDIT_PAGE_SIZE = 50
   const loading = ref(true)
   const errorMessage = ref<string | null>(null)
   const inTauri = isTauriRuntime()
@@ -88,7 +90,7 @@ export function useWorkport() {
         invoke<PendingToolApproval[]>('list_pending_tool_approvals'),
         invoke<BackgroundProcessInfo[]>('list_bg_processes'),
         invoke<MemoryMeta[]>('list_memories'),
-        invoke<AuditLogEntry[]>('list_recent_audit_logs', { limit: 100 }),
+        invoke<AuditLogEntry[]>('list_recent_audit_logs', { limit: AUDIT_PAGE_SIZE }),
       ])
       snapshot.value = snap
       rulesConfig.value = rules
@@ -99,6 +101,7 @@ export function useWorkport() {
       bgProcesses.value = procs
       memories.value = mems
       auditLogs.value = logs
+      auditHasMore.value = logs.length >= AUDIT_PAGE_SIZE
       errorMessage.value = null
     } catch (err) {
       errorMessage.value = String(err)
@@ -272,10 +275,38 @@ export function useWorkport() {
       pendingToolApprovals.value = await invoke<PendingToolApproval[]>(
         'list_pending_tool_approvals',
       )
-      auditLogs.value = await invoke<AuditLogEntry[]>('list_recent_audit_logs', { limit: 100 })
+      const latestLogs = await invoke<AuditLogEntry[]>('list_recent_audit_logs', {
+        limit: AUDIT_PAGE_SIZE,
+      })
+      if (auditLogs.value.length === 0) {
+        auditLogs.value = latestLogs
+        auditHasMore.value = latestLogs.length >= AUDIT_PAGE_SIZE
+      } else {
+        const existingIds = new Set(auditLogs.value.map((l) => l.id))
+        const newlyAdded = latestLogs.filter((l) => !existingIds.has(l.id))
+        if (newlyAdded.length > 0) {
+          auditLogs.value = [...newlyAdded, ...auditLogs.value]
+        }
+      }
       errorMessage.value = null
     } catch (err) {
       errorMessage.value = String(err)
+    }
+  }
+
+  async function fetchAuditLogs(
+    limit = AUDIT_PAGE_SIZE,
+    beforeId?: number,
+  ): Promise<AuditLogEntry[] | null> {
+    if (!inTauri) return null
+    try {
+      return await invoke<AuditLogEntry[]>('list_recent_audit_logs', {
+        limit,
+        ...(beforeId !== undefined ? { beforeId } : {}),
+      })
+    } catch (err) {
+      errorMessage.value = String(err)
+      return null
     }
   }
 
@@ -412,6 +443,7 @@ export function useWorkport() {
     bgProcesses,
     memories,
     auditLogs,
+    auditHasMore,
     loading,
     errorMessage,
     inTauri,
@@ -428,6 +460,7 @@ export function useWorkport() {
     rejectOAuth,
     setOAuthPairingEnabled,
     resolveToolApproval,
+    fetchAuditLogs,
     refreshProcesses,
     readProcessLogs,
     stopProcess,

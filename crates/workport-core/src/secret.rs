@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use hmac::{Hmac, Mac};
@@ -48,6 +48,30 @@ impl KeyringSecretProvider {
             cached_key: Mutex::new(None),
         }
     }
+
+    /// Read an existing key from the OS keyring without creating a new entry if absent.
+    pub fn try_get_existing_key(&self) -> Result<Option<[u8; 32]>> {
+        let mut cache = self
+            .cached_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(key) = *cache {
+            return Ok(Some(key));
+        }
+
+        let entry = keyring::Entry::new(&self.service, &self.account)
+            .map_err(|e| WorkportError::Keyring(e.to_string()))?;
+
+        match entry.get_password() {
+            Ok(encoded) => {
+                let key = decode_hex_key(&encoded)?;
+                *cache = Some(key);
+                Ok(Some(key))
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(WorkportError::Keyring(e.to_string())),
+        }
+    }
 }
 
 impl SecretProvider for KeyringSecretProvider {
@@ -81,8 +105,8 @@ impl SecretProvider for KeyringSecretProvider {
     }
 }
 
-/// File-backed secret provider (0600 permissions) for local development builds,
-/// avoiding repeated macOS Keychain ACL prompts on unsigned/ad-hoc debug binaries.
+/// File-backed secret provider (0600 permissions inside ~/.workport, which is 0700 and hard-locked),
+/// avoiding repeated macOS Keychain ACL prompts on unsigned/ad-hoc or recompiled binaries.
 pub struct FileSecretProvider {
     path: PathBuf,
     cached_key: Mutex<Option<[u8; 32]>>,
@@ -94,6 +118,78 @@ impl FileSecretProvider {
             path: path.into(),
             cached_key: Mutex::new(None),
         }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Persist a specific HMAC key to disk with 0600 permissions and update the in-memory cache.
+    pub fn store_key(&self, key: [u8; 32]) -> Result<()> {
+        let mut cache = self
+            .cached_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        atomic_write_0600(&self.path, hex::encode(key).as_bytes())?;
+        *cache = Some(key);
+        Ok(())
+    }
+
+    /// Load the HMAC key from `self.path`, performing a one-time migration if needed:
+    /// 1. If `self.path` already exists, read it directly without touching the OS keyring.
+    /// 2. If a `legacy_file` (e.g. `dev-hmac.key`) exists and is valid, migrate it to `self.path`.
+    /// 3. If `has_existing_state` is true (existing config/rules/db), attempt a one-time read
+    ///    from `load_legacy_keyring`; if found, persist it to `self.path`.
+    /// 4. Otherwise (fresh install or no keyring entry), generate and persist a new random key.
+    pub fn load_or_migrate_hmac_key<F>(
+        &self,
+        legacy_file: Option<&Path>,
+        has_existing_state: bool,
+        load_legacy_keyring: F,
+    ) -> Result<[u8; 32]>
+    where
+        F: FnOnce() -> Result<Option<[u8; 32]>>,
+    {
+        let mut cache = self
+            .cached_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(key) = *cache {
+            return Ok(key);
+        }
+
+        if self.path.exists() {
+            let encoded = fs::read_to_string(&self.path)?;
+            let key = decode_hex_key(&encoded)?;
+            *cache = Some(key);
+            return Ok(key);
+        }
+
+        if let Some(legacy_path) = legacy_file {
+            if legacy_path.exists() {
+                if let Ok(encoded) = fs::read_to_string(legacy_path) {
+                    if let Ok(key) = decode_hex_key(&encoded) {
+                        atomic_write_0600(&self.path, hex::encode(key).as_bytes())?;
+                        *cache = Some(key);
+                        return Ok(key);
+                    }
+                }
+            }
+        }
+
+        if has_existing_state {
+            if let Some(key) = load_legacy_keyring()? {
+                atomic_write_0600(&self.path, hex::encode(key).as_bytes())?;
+                *cache = Some(key);
+                return Ok(key);
+            }
+        }
+
+        let mut key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut key);
+        atomic_write_0600(&self.path, hex::encode(key).as_bytes())?;
+        *cache = Some(key);
+        Ok(key)
     }
 }
 
@@ -208,5 +304,98 @@ mod tests {
         let provider3 = FileSecretProvider::new(&key_path);
         let key3 = provider3.get_or_create_hmac_key().unwrap();
         assert_eq!(key2, key3);
+    }
+
+    #[test]
+    fn migration_skips_keyring_on_fresh_install_and_when_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let master_path = dir.path().join("master.key");
+
+        // Fresh install (has_existing_state = false): must never touch keyring.
+        let provider = FileSecretProvider::new(&master_path);
+        let mut keyring_called = false;
+        let key1 = provider
+            .load_or_migrate_hmac_key(None, false, || {
+                keyring_called = true;
+                Ok(None)
+            })
+            .unwrap();
+        assert!(!keyring_called);
+        assert!(master_path.exists());
+
+        // Subsequent startup with master.key present: must never touch keyring even with existing state.
+        let provider2 = FileSecretProvider::new(&master_path);
+        let key2 = provider2
+            .load_or_migrate_hmac_key(None, true, || {
+                keyring_called = true;
+                Ok(None)
+            })
+            .unwrap();
+        assert!(!keyring_called);
+        assert_eq!(key1, key2);
+    }
+
+    #[test]
+    fn migration_imports_existing_keyring_key_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let master_path = dir.path().join("master.key");
+        let legacy_key = [0x42u8; 32];
+
+        let provider = FileSecretProvider::new(&master_path);
+        let mut keyring_calls = 0usize;
+        let migrated = provider
+            .load_or_migrate_hmac_key(None, true, || {
+                keyring_calls += 1;
+                Ok(Some(legacy_key))
+            })
+            .unwrap();
+        assert_eq!(keyring_calls, 1);
+        assert_eq!(migrated, legacy_key);
+        assert!(master_path.exists());
+
+        // Next startup reads master.key directly without hitting keyring again.
+        let provider2 = FileSecretProvider::new(&master_path);
+        let loaded = provider2
+            .load_or_migrate_hmac_key(None, true, || {
+                keyring_calls += 1;
+                Ok(Some([0x99u8; 32]))
+            })
+            .unwrap();
+        assert_eq!(keyring_calls, 1);
+        assert_eq!(loaded, legacy_key);
+    }
+
+    #[test]
+    fn migration_prefers_legacy_dev_file_over_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let master_path = dir.path().join("master.key");
+        let legacy_dev_path = dir.path().join("dev-hmac.key");
+        let dev_key = [0x11u8; 32];
+        atomic_write_0600(&legacy_dev_path, hex::encode(dev_key).as_bytes()).unwrap();
+
+        let provider = FileSecretProvider::new(&master_path);
+        let mut keyring_called = false;
+        let migrated = provider
+            .load_or_migrate_hmac_key(Some(&legacy_dev_path), true, || {
+                keyring_called = true;
+                Ok(Some([0x99u8; 32]))
+            })
+            .unwrap();
+        assert!(!keyring_called);
+        assert_eq!(migrated, dev_key);
+        assert!(master_path.exists());
+    }
+
+    #[test]
+    fn migration_does_not_overwrite_when_keyring_read_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let master_path = dir.path().join("master.key");
+
+        let provider = FileSecretProvider::new(&master_path);
+        let err = provider.load_or_migrate_hmac_key(None, true, || {
+            Err(WorkportError::Keyring("user denied".into()))
+        });
+        assert!(err.is_err());
+        assert!(!master_path.exists());
     }
 }

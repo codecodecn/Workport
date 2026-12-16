@@ -248,6 +248,7 @@ pub struct WorkportPaths {
     pub rules_file: PathBuf,
     pub db_file: PathBuf,
     pub memory_dir: PathBuf,
+    pub master_key_file: PathBuf,
 }
 
 impl WorkportPaths {
@@ -263,8 +264,14 @@ impl WorkportPaths {
             rules_file: root.join("rules.json"),
             db_file: root.join("workport.db"),
             memory_dir: root.join("memory"),
+            master_key_file: root.join("master.key"),
             root,
         }
+    }
+
+    /// Returns true if any persisted config, rules, or database file already exists.
+    pub fn has_existing_state(&self) -> bool {
+        self.config_file.exists() || self.rules_file.exists() || self.db_file.exists()
     }
 
     /// Ensure ~/.workport and its memory directory exist with 0700 permissions on Unix.
@@ -277,7 +284,7 @@ impl WorkportPaths {
     }
 }
 
-/// Single-writer config persistence manager (0600 atomic writes + Keychain HMAC integrity).
+/// Single-writer config persistence manager (0600 atomic writes + HMAC integrity).
 pub struct WorkportStorage {
     paths: WorkportPaths,
     secret_provider: Arc<dyn SecretProvider>,

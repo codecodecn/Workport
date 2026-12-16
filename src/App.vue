@@ -42,6 +42,7 @@ const {
   bgProcesses,
   memories,
   auditLogs,
+  auditHasMore,
   loading,
   errorMessage,
   inTauri,
@@ -58,6 +59,7 @@ const {
   rejectOAuth,
   setOAuthPairingEnabled,
   resolveToolApproval,
+  fetchAuditLogs,
   refreshProcesses,
   readProcessLogs,
   stopProcess,
@@ -85,9 +87,29 @@ const justCreatedToken = ref<CreatedBearerToken | null>(null)
 // OAuth pairing switch
 const oauthPairingEnabledInput = ref(snapshot.value.config.oauth_pairing_enabled)
 
-// Audit log filters
+// Audit log filters & auto-refresh
 const auditToolFilter = ref('')
 const auditStatusFilter = ref<'all' | 'success' | 'failed'>('all')
+const auditAutoRefresh = ref(false)
+const auditTransitionActive = ref(false)
+const auditLoadingMore = ref(false)
+const freshAuditLogIds = ref<Set<number>>(new Set())
+const mainScrollRef = ref<HTMLElement | null>(null)
+const auditLoadMoreSentinelRef = ref<HTMLElement | null>(null)
+
+const AUDIT_POLL_INTERVAL_MS = 2000
+const AUDIT_INSERT_INTERVAL_MS = 140
+const AUDIT_PAGE_SIZE = 50
+const auditWindowSize = ref(AUDIT_PAGE_SIZE)
+
+let auditPollTimer: number | null = null
+let auditDrainTimer: number | null = null
+let auditTransitionResetTimer: number | null = null
+let auditLoadMoreObserver: IntersectionObserver | null = null
+let auditPollInFlight = false
+let auditPollSession = 0
+let incomingAuditQueue: AuditLogEntry[] = []
+const freshHighlightTimers = new Map<number, number>()
 
 // Modals and banners state
 const showAutoModeModal = ref(false)
@@ -509,8 +531,266 @@ onMounted(() => {
   window.addEventListener('keydown', onAppKeydown)
 })
 
+function clearAuditFreshHighlights() {
+  for (const timer of freshHighlightTimers.values()) {
+    window.clearTimeout(timer)
+  }
+  freshHighlightTimers.clear()
+  if (freshAuditLogIds.value.size > 0) {
+    freshAuditLogIds.value = new Set()
+  }
+}
+
+function markAuditLogFresh(id: number) {
+  const existing = freshHighlightTimers.get(id)
+  if (existing !== undefined) {
+    window.clearTimeout(existing)
+  }
+  const next = new Set(freshAuditLogIds.value)
+  next.add(id)
+  freshAuditLogIds.value = next
+
+  const timer = window.setTimeout(() => {
+    freshHighlightTimers.delete(id)
+    if (!freshAuditLogIds.value.has(id)) return
+    const updated = new Set(freshAuditLogIds.value)
+    updated.delete(id)
+    freshAuditLogIds.value = updated
+  }, 1200)
+  freshHighlightTimers.set(id, timer)
+}
+
+function scheduleAuditTransitionReset() {
+  if (auditTransitionResetTimer !== null) {
+    window.clearTimeout(auditTransitionResetTimer)
+  }
+  auditTransitionResetTimer = window.setTimeout(() => {
+    auditTransitionResetTimer = null
+    if (incomingAuditQueue.length === 0) {
+      auditTransitionActive.value = false
+    }
+  }, 420)
+}
+
+function stopAuditAutoRefreshLoop() {
+  auditPollSession += 1
+  if (auditPollTimer !== null) {
+    window.clearInterval(auditPollTimer)
+    auditPollTimer = null
+  }
+  if (auditDrainTimer !== null) {
+    window.clearTimeout(auditDrainTimer)
+    auditDrainTimer = null
+  }
+  if (auditTransitionResetTimer !== null) {
+    window.clearTimeout(auditTransitionResetTimer)
+    auditTransitionResetTimer = null
+  }
+  incomingAuditQueue = []
+  auditTransitionActive.value = false
+  auditPollInFlight = false
+}
+
+function drainIncomingAuditQueue(session: number) {
+  if (session !== auditPollSession) return
+  if (incomingAuditQueue.length === 0) {
+    auditDrainTimer = null
+    scheduleAuditTransitionReset()
+    return
+  }
+
+  const nextLog = incomingAuditQueue.shift()!
+  auditTransitionActive.value = true
+
+  if (!auditLogs.value.some((item) => item.id === nextLog.id)) {
+    const nextList = [nextLog, ...auditLogs.value]
+    if (nextList.length > auditWindowSize.value) {
+      auditLogs.value = nextList.slice(0, auditWindowSize.value)
+      auditHasMore.value = true
+    } else {
+      auditLogs.value = nextList
+    }
+    markAuditLogFresh(nextLog.id)
+  }
+
+  if (incomingAuditQueue.length > 0) {
+    auditDrainTimer = window.setTimeout(() => {
+      drainIncomingAuditQueue(session)
+    }, AUDIT_INSERT_INTERVAL_MS)
+  } else {
+    auditDrainTimer = null
+    scheduleAuditTransitionReset()
+  }
+}
+
+async function pollIncomingAuditLogs(session: number) {
+  if (auditPollInFlight || session !== auditPollSession) return
+  auditPollInFlight = true
+  try {
+    const latest = await fetchAuditLogs(AUDIT_PAGE_SIZE)
+    if (!latest || session !== auditPollSession) return
+
+    const knownIds = new Set<number>()
+    let maxKnownId = -Infinity
+    for (const item of auditLogs.value) {
+      knownIds.add(item.id)
+      if (item.id > maxKnownId) maxKnownId = item.id
+    }
+    for (const item of incomingAuditQueue) {
+      knownIds.add(item.id)
+      if (item.id > maxKnownId) maxKnownId = item.id
+    }
+
+    const newEntries = latest
+      .filter((entry) => !knownIds.has(entry.id) && (maxKnownId === -Infinity || entry.id > maxKnownId))
+      .sort((a, b) => a.id - b.id)
+
+    if (newEntries.length === 0) return
+
+    incomingAuditQueue.push(...newEntries)
+    if (auditDrainTimer === null) {
+      drainIncomingAuditQueue(session)
+    }
+  } finally {
+    auditPollInFlight = false
+  }
+}
+
+async function loadMoreAuditLogs() {
+  if (auditLoadingMore.value || !auditHasMore.value || auditLogs.value.length === 0) return
+  let oldestId = Infinity
+  for (const item of auditLogs.value) {
+    if (item.id < oldestId) oldestId = item.id
+  }
+  if (!Number.isFinite(oldestId)) return
+
+  auditLoadingMore.value = true
+  try {
+    const older = await fetchAuditLogs(AUDIT_PAGE_SIZE, oldestId)
+    if (!older) return
+    auditTransitionActive.value = false
+    if (older.length < AUDIT_PAGE_SIZE) {
+      auditHasMore.value = false
+    }
+    if (older.length > 0) {
+      const existingIds = new Set(auditLogs.value.map((item) => item.id))
+      const uniqueOlder = older.filter((item) => !existingIds.has(item.id))
+      if (uniqueOlder.length > 0) {
+        const nextList = [...auditLogs.value, ...uniqueOlder]
+        auditWindowSize.value = Math.max(
+          auditWindowSize.value + AUDIT_PAGE_SIZE,
+          nextList.length,
+        )
+        auditLogs.value = nextList
+      }
+    }
+  } finally {
+    auditLoadingMore.value = false
+  }
+}
+
+async function startAuditAutoRefreshLoop() {
+  stopAuditAutoRefreshLoop()
+  const session = auditPollSession
+
+  // 开关刚打开时先一次性刷新全部，不触发逐条入场动画
+  auditTransitionActive.value = false
+  clearAuditFreshHighlights()
+
+  const latest = await fetchAuditLogs(AUDIT_PAGE_SIZE)
+  if (session !== auditPollSession) return
+  if (latest) {
+    if (auditLogs.value.length === 0) {
+      auditWindowSize.value = AUDIT_PAGE_SIZE
+      auditLogs.value = latest
+      auditHasMore.value = latest.length >= AUDIT_PAGE_SIZE
+    } else {
+      let currentMaxId = -Infinity
+      for (const item of auditLogs.value) {
+        if (item.id > currentMaxId) currentMaxId = item.id
+      }
+      const oldestInLatest = latest.length > 0 ? latest[latest.length - 1].id : -Infinity
+      // 若新日志与当前列表有衔接，按当前翻页窗口容量合并并隐藏超出窗口的旧日志；否则重置为最新一页
+      if (latest.length < AUDIT_PAGE_SIZE || oldestInLatest <= currentMaxId) {
+        const existingIds = new Set(auditLogs.value.map((item) => item.id))
+        const newlyAdded = latest.filter((item) => !existingIds.has(item.id))
+        if (newlyAdded.length > 0) {
+          const merged = [...newlyAdded, ...auditLogs.value]
+          if (merged.length > auditWindowSize.value) {
+            auditLogs.value = merged.slice(0, auditWindowSize.value)
+            auditHasMore.value = true
+          } else {
+            auditLogs.value = merged
+          }
+        }
+      } else {
+        auditWindowSize.value = AUDIT_PAGE_SIZE
+        auditLogs.value = latest
+        auditHasMore.value = true
+      }
+    }
+  }
+
+  auditPollTimer = window.setInterval(() => {
+    void pollIncomingAuditLogs(session)
+  }, AUDIT_POLL_INTERVAL_MS)
+}
+
+function handleToggleAuditAutoRefresh() {
+  auditAutoRefresh.value = !auditAutoRefresh.value
+  showToast(
+    auditAutoRefresh.value ? 'Auto refresh enabled' : 'Auto refresh paused',
+    'info',
+  )
+}
+
+watch(
+  [auditAutoRefresh, activeTab],
+  ([enabled, tab]) => {
+    if (enabled && tab === 'audit') {
+      void startAuditAutoRefreshLoop()
+    } else {
+      stopAuditAutoRefreshLoop()
+    }
+  },
+)
+
+watch([auditToolFilter, auditStatusFilter], () => {
+  auditTransitionActive.value = false
+})
+
+function teardownAuditLoadMoreObserver() {
+  if (auditLoadMoreObserver) {
+    auditLoadMoreObserver.disconnect()
+    auditLoadMoreObserver = null
+  }
+}
+
+watch(
+  [auditLoadMoreSentinelRef, mainScrollRef, activeTab, auditHasMore],
+  ([sentinel, root, tab, hasMore]) => {
+    teardownAuditLoadMoreObserver()
+    if (!sentinel || tab !== 'audit' || !hasMore) return
+    auditLoadMoreObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadMoreAuditLogs()
+        }
+      },
+      {
+        root: root ?? null,
+        rootMargin: '160px 0px',
+      },
+    )
+    auditLoadMoreObserver.observe(sentinel)
+  },
+)
+
 onUnmounted(() => {
   window.removeEventListener('keydown', onAppKeydown)
+  stopAuditAutoRefreshLoop()
+  clearAuditFreshHighlights()
+  teardownAuditLoadMoreObserver()
 })
 
 async function handleRemovePath(target: string) {
@@ -535,11 +815,6 @@ async function handleToggleOAuthPairing() {
 async function handleRejectOAuth(approvalId: string) {
   await rejectOAuth(approvalId)
   showToast('OAuth pairing request rejected', 'warning')
-}
-
-async function handleRefreshAuditLogs() {
-  await refreshAll()
-  showToast('Audit logs refreshed', 'info')
 }
 
 async function handleResolveTool(payload: { approvalId: string; decision: ApprovalDecision }) {
@@ -1113,7 +1388,7 @@ function toastStyleClass(type: string): string {
       </aside>
 
       <!-- Main Scrollable Content Area -->
-      <section class="flex-1 overflow-y-auto p-4 sm:p-6 bg-paper-50">
+      <section ref="mainScrollRef" class="flex-1 overflow-y-auto p-4 sm:p-6 bg-paper-50">
         <div v-if="loading" class="text-xs text-zinc-500 py-8 text-center">
           Loading local configuration...
         </div>
@@ -1656,23 +1931,31 @@ function toastStyleClass(type: string): string {
               </button>
               <button
                 type="button"
-                class="px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-50 text-zinc-700 border border-zinc-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
-                @click="handleRefreshAuditLogs"
+                role="switch"
+                :aria-checked="auditAutoRefresh"
+                class="px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-2 transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-900"
+                :class="
+                  auditAutoRefresh
+                    ? 'bg-port-50/80 border-port-200 text-port-800 hover:bg-port-50'
+                    : 'bg-white hover:bg-zinc-50 text-zinc-700 border-zinc-200'
+                "
+                @click="handleToggleAuditAutoRefresh"
               >
-                <svg
-                  class="w-3.5 h-3.5"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  viewBox="0 0 24 24"
+                <span
+                  class="w-1.5 h-1.5 rounded-full transition-colors"
+                  :class="auditAutoRefresh ? 'bg-port-600 animate-pulse' : 'bg-zinc-300'"
+                />
+                <span>Auto Refresh</span>
+                <span
+                  aria-hidden="true"
+                  class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors duration-200"
+                  :class="auditAutoRefresh ? 'bg-port-600' : 'bg-zinc-200'"
                 >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+                  <span
+                    class="inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform duration-200"
+                    :class="auditAutoRefresh ? 'translate-x-3.5' : 'translate-x-0.5'"
                   />
-                </svg>
-                Refresh
+                </span>
               </button>
             </div>
           </div>
@@ -1750,11 +2033,18 @@ function toastStyleClass(type: string): string {
             No matching logs
           </div>
 
-          <div v-else class="space-y-2.5">
+          <TransitionGroup
+            v-else
+            tag="div"
+            :name="auditTransitionActive ? 'audit-log' : ''"
+            :css="auditTransitionActive"
+            class="space-y-2.5"
+          >
             <details
               v-for="log in filteredAuditLogs"
               :key="log.id"
-              class="group card-surface rounded-2xl overflow-hidden"
+              class="group card-surface rounded-2xl overflow-hidden audit-log-card"
+              :class="{ 'audit-log-fresh': freshAuditLogIds.has(log.id) }"
             >
               <summary
                 class="px-4 py-3 flex items-center justify-between gap-3 cursor-pointer hover:bg-paper-50 list-none"
@@ -1808,6 +2098,29 @@ function toastStyleClass(type: string): string {
                 >{{ formatAuditParams(log.sanitized_args) }}</pre>
               </div>
             </details>
+          </TransitionGroup>
+
+          <!-- Audit Log Infinite Scroll Footer -->
+          <div
+            v-if="auditLogs.length > 0"
+            ref="auditLoadMoreSentinelRef"
+            class="py-3 flex items-center justify-center text-xs text-zinc-400"
+          >
+            <span v-if="auditLoadingMore" class="flex items-center gap-2 text-zinc-500">
+              <span class="w-1.5 h-1.5 rounded-full bg-port-600 animate-pulse" />
+              Loading older logs...
+            </span>
+            <button
+              v-else-if="auditHasMore"
+              type="button"
+              class="px-3 py-1 rounded-lg text-zinc-500 hover:text-zinc-800 hover:bg-paper-100 transition cursor-pointer"
+              @click="loadMoreAuditLogs"
+            >
+              Load more
+            </button>
+            <span v-else class="text-[11px] text-zinc-400">
+              All {{ auditLogs.length }} logs loaded
+            </span>
           </div>
         </div>
 
