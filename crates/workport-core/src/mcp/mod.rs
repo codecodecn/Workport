@@ -249,7 +249,7 @@ impl McpRouter {
                     "name": "workport",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "You are connected to the local development environment via Workport. Follow these core rules:\n1. On the first turn involving a local project, call get_environment_info to get allowed paths, toolchains, Git status, memory index, and the scope-filtered playbook (pass include_playbook: true for full details).\n2. For memory, use kebab-case buckets (pref-global / env-local / project-<name>), load selectively, merge before creating, and never store secrets or temporary TODOs; source: user overrides source: agent.\n3. Use search_code/find_files before reading line ranges with read_file; prefer edit_file for changes and start_background_process for long-running services.\n4. Writes, commands, and memory edits may trigger desktop approval. If rejected or timed out, inform the user instead of attempting workarounds."
+                "instructions": "You are connected to the local development environment via Workport. Follow these core rules:\n1. On the first turn involving a local project, call get_environment_info to get allowed paths, toolchains, Git status, memory index, and the scope-filtered playbook (pass include_playbook: true for full details).\n2. For memory, use kebab-case buckets (pref-global / env-local / project-<name>), load selectively, keep notes concise (point to repo docs like AGENTS.md rather than copying them), merge before creating, and never store secrets or temporary TODOs; source: user overrides source: agent.\n3. Use list_directory for tree structure, find_files to locate files by name/glob, and search_code (Rust regex, no lookaround) before reading line ranges with read_file; prefer edit_file for changes, use start_background_process for long-running tasks, and avoid sleep-polling loops in run_command.\n4. Writes, commands, and memory edits may be blocked by policy or trigger desktop approval. If denied by policy, rejected, or timed out, explain what was blocked and wait for the user instead of silently rewriting commands to bypass it."
             });
 
             return McpDispatchOutcome::Response {
@@ -328,6 +328,7 @@ impl McpRouter {
                     &outcome.decision_label,
                     if outcome.is_error { "error" } else { "ok" },
                     Some(elapsed_ms),
+                    outcome.error_summary.as_deref(),
                 );
                 let _ = self.db.prune_audit_logs(5000);
 

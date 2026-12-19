@@ -13,4 +13,4 @@ pub use policy::{
     CommandExecutionPlan, PolicyContext, PolicyDecision, analyze_command_for_direct_exec,
     contains_shell_metachars, evaluate_policy,
 };
-pub use sanitize::sanitize_args_for_audit;
+pub use sanitize::{sanitize_args_for_audit, sanitize_error_for_audit};

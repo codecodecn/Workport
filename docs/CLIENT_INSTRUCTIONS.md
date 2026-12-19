@@ -35,12 +35,13 @@ All workspace, command, process, and memory operations under this skill **must u
 - **Environment isolation**: Read and write memories only on the currently selected Workport MCP connector; do not mix environment-specific facts across different Workport instances.
 - **Naming**: Use `kebab-case` with stable buckets: `pref-global` (global coding & communication preferences), `env-local` (environment toolchains, ports, proxy conventions), and `project-<name>` (per-project architecture, build/test commands, directory layout, and verified pitfalls). Do not create dated or single-task scratch files.
 - **When to write**: Record only durable cross-session knowledge—explicit user corrections, non-obvious build/test commands, hard-won debugging conclusions, and settled architectural decisions.
+- **Pointer over copy**: Keep each memory note concise (~60–80 lines). If a repository already maintains docs such as `AGENTS.md` or `.future/memory/`, store a short pointer and high-signal pitfalls instead of copying full repo specs verbatim.
 - **Never store**: One-off task TODOs, details easily read from code, or any secrets, API keys, tokens, or sensitive environment variables.
 - **Merge over create**: Check the memory index first; when updating an existing topic, call `memory_read` first, merge and prune stale facts, and keep each note concise.
 - **Authority & safety**: `source: user` entries take precedence over `source: agent`. Before modifying a `source: user` entry or calling `memory_delete`, explain the proposed change and reason to the user.
 
 ## 3. Development & Approval Etiquette
-- Locate code with `search_code` / `find_files` before reading files in line ranges with `read_file`; prefer targeted `edit_file` over full-file `write_file`.
-- Use `run_command` for short builds/tests and `start_background_process` + `read_process_logs` for long-running dev servers or watchers.
-- File writes, command execution, network requests, and memory writes may trigger a desktop approval prompt. If rejected or timed out, explain what was blocked and wait for the user's instruction—never try to bypass approval by altering or splitting commands.
+- Use `list_directory` for directory tree overview, `find_files` to locate files by name or glob, and `search_code` (Rust regex syntax—no lookaround such as `(?=...)` / `(?!...)`) to pinpoint line numbers before reading line ranges with `read_file`; prefer targeted `edit_file` over full-file `write_file`.
+- Use `run_command` for short builds/tests and `start_background_process` + `read_process_logs` for long-running dev servers, watchers, or slow builds/deploys. Do not block `run_command` with long `sleep`-polling loops (for remote `nohup` jobs, run quick one-shot status/log checks instead).
+- File writes, command execution, network requests, and memory writes may be denied by policy or trigger a desktop approval prompt. If **denied by policy**, rejected, or timed out, explain what was blocked and wait for the user's instruction—never silently rewrite or split commands to bypass it.
 ```

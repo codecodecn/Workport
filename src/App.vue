@@ -58,6 +58,7 @@ const {
   revokeOAuthClient,
   rejectOAuth,
   setOAuthPairingEnabled,
+  setAutostartEnabled,
   resolveToolApproval,
   fetchAuditLogs,
   refreshProcesses,
@@ -86,6 +87,7 @@ const justCreatedToken = ref<CreatedBearerToken | null>(null)
 
 // OAuth pairing switch
 const oauthPairingEnabledInput = ref(snapshot.value.config.oauth_pairing_enabled)
+const autostartBusy = ref(false)
 
 // Audit log filters & auto-refresh
 const auditToolFilter = ref('')
@@ -809,6 +811,23 @@ async function handleToggleOAuthPairing() {
         : 'New OAuth pairing requests paused',
       'info',
     )
+  }
+}
+
+async function handleToggleAutostart() {
+  if (autostartBusy.value) return
+  autostartBusy.value = true
+  const next = !snapshot.value.autostart_enabled
+  try {
+    await setAutostartEnabled(next)
+    if (!errorMessage.value) {
+      showToast(
+        next ? 'Launch at login enabled (starts silently in tray)' : 'Launch at login disabled',
+        'info',
+      )
+    }
+  } finally {
+    autostartBusy.value = false
   }
 }
 
@@ -1544,6 +1563,37 @@ function toastStyleClass(type: string): string {
                   Copy
                 </button>
               </div>
+            </div>
+          </div>
+
+          <!-- Startup Settings Card -->
+          <div class="card-surface rounded-2xl p-5">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+              <div class="space-y-0.5">
+                <h2 class="text-sm font-semibold text-zinc-900">Launch at Login</h2>
+                <p class="text-xs text-zinc-500">
+                  Start Workport silently in the background (tray only, no window) when you sign in.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="snapshot.autostart_enabled"
+                aria-label="Launch at Login"
+                :disabled="autostartBusy"
+                class="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                :class="
+                  snapshot.autostart_enabled
+                    ? 'bg-zinc-900 border-zinc-900'
+                    : 'bg-paper-200 border-zinc-300'
+                "
+                @click="handleToggleAutostart"
+              >
+                <span
+                  class="inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform"
+                  :class="snapshot.autostart_enabled ? 'translate-x-5.5' : 'translate-x-1'"
+                />
+              </button>
             </div>
           </div>
         </div>

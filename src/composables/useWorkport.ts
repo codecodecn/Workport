@@ -40,6 +40,7 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   rules_count: 5,
   data_dir: '~/.workport',
   mcp_running: false,
+  autostart_enabled: false,
   integrity_warning: null,
   pending_oauth_count: 0,
   pending_tool_count: 0,
@@ -265,6 +266,19 @@ export function useWorkport() {
     }
   }
 
+  async function setAutostartEnabled(enabled: boolean) {
+    if (!inTauri) {
+      snapshot.value.autostart_enabled = enabled
+      return
+    }
+    try {
+      snapshot.value = await invoke<AppSnapshot>('set_autostart_enabled', { enabled })
+      errorMessage.value = null
+    } catch (err) {
+      errorMessage.value = String(err)
+    }
+  }
+
   async function resolveToolApproval(approvalId: string, decision: ApprovalDecision) {
     if (!inTauri) return
     try {
@@ -459,6 +473,7 @@ export function useWorkport() {
     revokeOAuthClient,
     rejectOAuth,
     setOAuthPairingEnabled,
+    setAutostartEnabled,
     resolveToolApproval,
     fetchAuditLogs,
     refreshProcesses,

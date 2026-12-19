@@ -212,11 +212,10 @@ pub fn evaluate_policy(
         };
     }
 
-    // 1. Fallback Deny for dangerous command patterns
+    // 1. Fallback Deny for dangerous command patterns (boundary-aware matching)
     if let Some(ref cmd) = ctx.command {
-        let lower_cmd = cmd.to_ascii_lowercase();
         for pat in &rules.dangerous_command_patterns {
-            if !pat.trim().is_empty() && lower_cmd.contains(&pat.to_ascii_lowercase()) {
+            if matches_dangerous_pattern(cmd, pat) {
                 return PolicyDecision::Deny {
                     reason: format!("Matched dangerous command blocklist pattern: `{pat}`"),
                 };
@@ -401,5 +400,88 @@ pub fn evaluate_policy(
             allow_permanent_grant: true,
             direct_exec_argv: direct_argv,
         }
+    }
+}
+
+/// Boundary-aware matcher for `dangerous_command_patterns` so that e.g. `rm -rf /`
+/// still blocks `rm -rf /`, `rm -rf /*`, and `ssh host 'rm -rf /'`, while not
+/// false-positiving on `rm -rf /tmp/build-dir`, and `sudo` does not match `pseudocode`.
+pub fn matches_dangerous_pattern(cmd: &str, pattern: &str) -> bool {
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    let lower_cmd = cmd.to_ascii_lowercase();
+    let starts_alnum = pat.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let ends_slash = pat.ends_with('/');
+    let ends_alnum = pat.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+
+    let mut search_from = 0;
+    while let Some(rel_idx) = lower_cmd[search_from..].find(&pat) {
+        let start = search_from + rel_idx;
+        let end = start + pat.len();
+
+        let left_ok = if starts_alnum {
+            lower_cmd[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        } else {
+            true
+        };
+
+        let right_ok = if ends_slash {
+            lower_cmd[end..].chars().next().is_none_or(|c| {
+                !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-' | '+' | '~')
+            })
+        } else if ends_alnum {
+            lower_cmd[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+        } else {
+            true
+        };
+
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = start + 1;
+        while search_from < lower_cmd.len() && !lower_cmd.is_char_boundary(search_from) {
+            search_from += 1;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_dangerous_pattern;
+
+    #[test]
+    fn dangerous_pattern_rm_rf_root_vs_subpath() {
+        assert!(matches_dangerous_pattern("rm -rf /", "rm -rf /"));
+        assert!(matches_dangerous_pattern("rm -rf /*", "rm -rf /"));
+        assert!(matches_dangerous_pattern("rm -rf / && echo done", "rm -rf /"));
+        assert!(matches_dangerous_pattern("ssh host 'rm -rf /'", "rm -rf /"));
+        assert!(matches_dangerous_pattern("echo ok; RM -RF /;", "rm -rf /"));
+
+        // Subpaths under / should not be false-positived by `rm -rf /`
+        assert!(!matches_dangerous_pattern("rm -rf /tmp/docker-deploy-cfg", "rm -rf /"));
+        assert!(!matches_dangerous_pattern(
+            "ssh fgbot 'rm -rf /tmp/docker-deploy-cfg && mkdir -p /tmp/docker-deploy-cfg'",
+            "rm -rf /"
+        ));
+    }
+
+    #[test]
+    fn dangerous_pattern_word_boundaries() {
+        assert!(matches_dangerous_pattern("sudo ls", "sudo"));
+        assert!(matches_dangerous_pattern("echo hi && sudo reboot", "sudo"));
+        assert!(!matches_dangerous_pattern("grep pseudocode README.md", "sudo"));
+        assert!(!matches_dangerous_pattern("cat /etc/sudoers", "sudo"));
+
+        assert!(matches_dangerous_pattern("mkfs.ext4 /dev/sda1", "mkfs"));
+        assert!(matches_dangerous_pattern("dd if=/dev/zero of=/dev/sda", "dd if="));
     }
 }

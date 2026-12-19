@@ -55,6 +55,7 @@ pub struct AuditLogEntry {
     pub decision: String,
     pub status: String,
     pub duration_ms: Option<i64>,
+    pub error_summary: Option<String>,
 }
 
 /// Persisted MCP session record.
@@ -141,7 +142,8 @@ impl Database {
                 sanitized_args TEXT NOT NULL,
                 decision TEXT NOT NULL,
                 status TEXT NOT NULL,
-                duration_ms INTEGER
+                duration_ms INTEGER,
+                error_summary TEXT
             );
 
             CREATE TABLE IF NOT EXISTS mcp_sessions (
@@ -158,6 +160,17 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_mcp_sessions_last_active ON mcp_sessions(last_active_at);
             ",
         )?;
+
+        // Idempotent migration for existing databases created before error_summary was added.
+        let has_error_summary: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(audit_logs)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            cols.filter_map(|c| c.ok()).any(|name| name == "error_summary")
+        };
+        if !has_error_summary {
+            conn.execute("ALTER TABLE audit_logs ADD COLUMN error_summary TEXT", [])?;
+        }
+
         Ok(())
     }
 
@@ -384,13 +397,14 @@ impl Database {
         decision: &str,
         status: &str,
         duration_ms: Option<i64>,
+        error_summary: Option<&str>,
     ) -> Result<i64> {
         let conn = self.conn.lock().expect("SQLite mutex poisoned");
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO audit_logs
-             (timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms, error_summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 now,
                 actor_type,
@@ -400,7 +414,8 @@ impl Database {
                 sanitized_args,
                 decision,
                 status,
-                duration_ms
+                duration_ms,
+                error_summary
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -429,13 +444,14 @@ impl Database {
                 decision: row.get(7)?,
                 status: row.get(8)?,
                 duration_ms: row.get(9)?,
+                error_summary: row.get(10)?,
             })
         };
 
         let mut out = Vec::new();
         if let Some(cursor) = before_id {
             let mut stmt = conn.prepare(
-                "SELECT id, timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms
+                "SELECT id, timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms, error_summary
                  FROM audit_logs WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![cursor, limit], map_row)?;
@@ -444,7 +460,7 @@ impl Database {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms
+                "SELECT id, timestamp, actor_type, actor_id, session_id, tool_name, sanitized_args, decision, status, duration_ms, error_summary
                  FROM audit_logs ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit], map_row)?;
@@ -646,6 +662,7 @@ mod tests {
                 "allow",
                 "ok",
                 Some(12),
+                None,
             )
             .unwrap();
         }

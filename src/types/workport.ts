@@ -32,6 +32,7 @@ export interface AppSnapshot {
   rules_count: number
   data_dir: string
   mcp_running: boolean
+  autostart_enabled: boolean
   integrity_warning: string | null
   pending_oauth_count: number
   pending_tool_count: number
@@ -156,4 +157,5 @@ export interface AuditLogEntry {
   decision: string
   status: string
   duration_ms: number | null
+  error_summary?: string | null
 }

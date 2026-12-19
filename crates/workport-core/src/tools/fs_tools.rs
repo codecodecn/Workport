@@ -288,7 +288,15 @@ pub fn execute_search_code(args: &Value, guard: &PathGuard) -> Result<Value, Str
     let matcher = RegexMatcherBuilder::new()
         .fixed_strings(!is_regex)
         .build(query)
-        .map_err(|e| format!("Invalid search pattern: {e}"))?;
+        .map_err(|e| {
+            if is_regex && (query.contains("(?=") || query.contains("(?!") || query.contains("(?<=") || query.contains("(?<!")) {
+                format!(
+                    "Invalid search pattern: {e}. Note: search_code uses Rust regex syntax, which does not support lookaround assertions like (?=...) or (?!...); use a simpler regex or filter results after matching."
+                )
+            } else {
+                format!("Invalid search pattern: {e}")
+            }
+        })?;
 
     let mut searcher = SearcherBuilder::new()
         .binary_detection(BinaryDetection::quit(b'\x00'))

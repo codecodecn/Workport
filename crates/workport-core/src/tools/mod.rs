@@ -3,7 +3,8 @@ pub mod http_tool;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,7 +19,7 @@ use crate::memory;
 use crate::process::{DEFAULT_CMD_TIMEOUT_SECS, ProcessManager};
 use crate::security::{
     ApprovalDecision, PathGuard, PolicyContext, PolicyDecision, ToolApprovalQueue,
-    evaluate_policy, sanitize_args_for_audit,
+    evaluate_policy, sanitize_args_for_audit, sanitize_error_for_audit,
 };
 
 /// Explicitly declare all 4 MCP Tool Annotation hints instead of relying on protocol defaults.
@@ -44,6 +45,7 @@ pub struct ToolExecutionOutcome {
     pub mcp_result: Value,
     pub decision_label: String,
     pub is_error: bool,
+    pub error_summary: Option<String>,
 }
 
 /// Schemas and explicit 4-field annotations for all 18 MCP tools.
@@ -52,7 +54,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         // ---- Core 8 Tools ----
         ToolDefinition {
             name: "list_directory".into(),
-            description: "List files and subdirectories under a path with depth limits, automatically filtering .git, node_modules, build artifacts, and blocked paths.".into(),
+            description: "Browse directory tree structure under a path with depth limits (automatically filtering .git, node_modules, build artifacts, and blocked paths). Use find_files instead when locating specific files by name or extension.".into(),
             input_schema: json!({
                 "type": "object",
                 "required": ["path"],
@@ -72,7 +74,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "search_code".into(),
-            description: "Full-text search by keyword or regex across a directory, returning file paths, line numbers, and context while skipping binaries and blocked paths.".into(),
+            description: "Full-text search by keyword or regex across a directory, returning file paths, line numbers, and context while skipping binaries and blocked paths. When is_regex is true, uses Rust regex syntax (lookaround like (?=...) / (?!...) is not supported).".into(),
             input_schema: json!({
                 "type": "object",
                 "required": ["path", "query"],
@@ -94,7 +96,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "find_files".into(),
-            description: "Find files matching a glob pattern (e.g., **/*.test.ts).".into(),
+            description: "Find files matching a filename or glob pattern (e.g., **/*.test.ts, *config*). Prefer over list_directory when locating specific files.".into(),
             input_schema: json!({
                 "type": "object",
                 "required": ["path", "pattern"],
@@ -201,7 +203,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "run_command".into(),
-            description: "Run a short-lived shell command (up to 120s) for builds, tests, lint, or Git; use start_background_process for long-running services.".into(),
+            description: "Run a short-lived shell command (up to 120s) for builds, tests, lint, or Git. Avoid long sleep-polling loops here; use start_background_process + read_process_logs for long-running tasks or services.".into(),
             input_schema: json!({
                 "type": "object",
                 "required": ["command"],
@@ -631,6 +633,7 @@ pub async fn execute_tool_with_policy(
                 }),
                 decision_label,
                 is_error: false,
+                error_summary: None,
             }
         }
         Err(err_msg) => error_outcome(&decision_label, err_msg),
@@ -638,13 +641,16 @@ pub async fn execute_tool_with_policy(
 }
 
 fn error_outcome(decision_label: &str, err_msg: impl Into<String>) -> ToolExecutionOutcome {
+    let msg = err_msg.into();
+    let summary = sanitize_error_for_audit(&msg);
     ToolExecutionOutcome {
         mcp_result: json!({
-            "content": [{ "type": "text", "text": err_msg.into() }],
+            "content": [{ "type": "text", "text": msg }],
             "isError": true
         }),
         decision_label: decision_label.to_string(),
         is_error: true,
+        error_summary: Some(summary),
     }
 }
 
@@ -794,16 +800,7 @@ fn run_get_environment_info(
     guard: &PathGuard,
     process_manager: &ProcessManager,
 ) -> Value {
-    let runtimes = json!({
-        "node": probe_version("node", &["--version"]),
-        "pnpm": probe_version("pnpm", &["--version"]),
-        "python3": probe_version("python3", &["--version"]),
-        "rustc": probe_version("rustc", &["--version"]),
-        "cargo": probe_version("cargo", &["--version"]),
-        "go": probe_version("go", &["version"]),
-        "git": probe_version("git", &["--version"]),
-        "docker": probe_version("docker", &["--version"]),
-    });
+    let runtimes = cached_runtime_versions();
 
     let requested_cwd = args
         .get("cwd")
@@ -868,15 +865,15 @@ fn build_dynamic_playbook(identity: &AuthIdentity, detailed: bool) -> Value {
 
     let mut workflow = Vec::new();
     if can_read {
-        workflow.push("Locate code with search_code / find_files before reading line ranges with read_file.");
+        workflow.push("Use list_directory for tree overview, find_files to locate files by name/glob, and search_code (Rust regex, no lookaround) to pinpoint line numbers before reading ranges with read_file.");
     }
     if can_write {
         workflow.push("Prefer targeted edit_file over full-file write_file; overwrites and protected paths trigger desktop approval.");
     }
     if can_exec {
-        workflow.push("Use run_command for short builds/tests and start_background_process + read_process_logs for long-running services.");
+        workflow.push("Use run_command for short builds/tests and start_background_process + read_process_logs for long-running services or tasks; avoid blocking run_command with sleep-polling loops.");
     }
-    workflow.push("If desktop approval is rejected or times out, inform the user and wait instead of attempting workarounds.");
+    workflow.push("If a call is denied by policy, rejected, or timed out, explain what was blocked and wait for the user instead of silently rewriting or splitting commands to bypass it.");
 
     let memory_protocol = if can_mem_read || can_mem_write {
         let mut rules = Vec::new();
@@ -886,8 +883,8 @@ fn build_dynamic_playbook(identity: &AuthIdentity, detailed: bool) -> Value {
         }
         if can_mem_write {
             rules.push("Use kebab-case buckets (pref-global / env-local / project-<name>); do not create dated or single-task files.");
-            rules.push("Record only durable cross-session facts; merge via memory_read before updating; never store secrets, tokens, or temporary TODOs.");
-            rules.push("Explain the reason to the user before editing a source: user entry or calling memory_delete.");
+            rules.push("Record only durable cross-session facts; keep each note concise (~60-80 lines) and point to repo docs (e.g. AGENTS.md) instead of copying them verbatim.");
+            rules.push("Merge via memory_read before updating; never store secrets, tokens, or temporary TODOs; explain the reason before editing a source: user entry or calling memory_delete.");
         }
         Some(json!({
             "naming_buckets": ["pref-global", "env-local", "project-<name>"],
@@ -917,6 +914,33 @@ fn build_dynamic_playbook(identity: &AuthIdentity, detailed: bool) -> Value {
             "tip": "Call get_environment_info(include_playbook: true) for the full operational and approval playbook."
         })
     }
+}
+
+fn cached_runtime_versions() -> Value {
+    const CACHE_TTL: Duration = Duration::from_secs(300);
+    static RUNTIME_CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+    let cache = RUNTIME_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((captured_at, ref val)) = *guard {
+            if captured_at.elapsed() < CACHE_TTL {
+                return val.clone();
+            }
+        }
+    }
+    let probed = json!({
+        "node": probe_version("node", &["--version"]),
+        "pnpm": probe_version("pnpm", &["--version"]),
+        "python3": probe_version("python3", &["--version"]),
+        "rustc": probe_version("rustc", &["--version"]),
+        "cargo": probe_version("cargo", &["--version"]),
+        "go": probe_version("go", &["version"]),
+        "git": probe_version("git", &["--version"]),
+        "docker": probe_version("docker", &["--version"]),
+    });
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), probed.clone()));
+    }
+    probed
 }
 
 fn probe_version(program: &str, args: &[&str]) -> Option<String> {

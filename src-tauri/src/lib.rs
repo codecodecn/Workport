@@ -6,8 +6,19 @@ use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
 };
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
+
+const AUTOSTART_ARG: &str = "--autostart";
+
+fn is_silent_autostart_launch() -> bool {
+    std::env::args().any(|arg| arg == AUTOSTART_ARG)
+}
+
+fn is_autostart_enabled(app: &AppHandle) -> bool {
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
 use workport_core::{
     AppConfig, ApprovalDecision, AuditLogEntry, AuthManager, BackgroundProcessInfo,
     BearerTokenRecord, CreatedBearerToken, Database, FileSecretProvider, InMemorySecretProvider,
@@ -37,6 +48,7 @@ pub struct AppSnapshot {
     pub rules_count: usize,
     pub data_dir: String,
     pub mcp_running: bool,
+    pub autostart_enabled: bool,
     pub integrity_warning: Option<String>,
     pub pending_oauth_count: usize,
     pub pending_tool_count: usize,
@@ -147,10 +159,11 @@ impl DesktopState {
         })
     }
 
-    fn snapshot(&self) -> AppSnapshot {
+    fn snapshot(&self, app: &AppHandle) -> AppSnapshot {
         let config = self.config.read().expect("config lock poisoned").clone();
         let rules_count = self.rules.read().expect("rules lock poisoned").rules.len();
         let mcp_running = *self.mcp_running.read().expect("mcp_running lock poisoned");
+        let autostart_enabled = is_autostart_enabled(app);
         let integrity_warning = self
             .integrity_warning
             .read()
@@ -168,6 +181,7 @@ impl DesktopState {
             rules_count,
             data_dir: self.storage.paths().root.display().to_string(),
             mcp_running,
+            autostart_enabled,
             integrity_warning,
             pending_oauth_count: self.auth.list_pending_oauth_approvals().len(),
             pending_tool_count: self.approval_queue.list_pending().len(),
@@ -177,8 +191,8 @@ impl DesktopState {
 }
 
 #[tauri::command]
-fn get_app_snapshot(state: State<'_, DesktopState>) -> AppSnapshot {
-    state.snapshot()
+fn get_app_snapshot(app: AppHandle, state: State<'_, DesktopState>) -> AppSnapshot {
+    state.snapshot(&app)
 }
 
 async fn start_mcp_server_inner(
@@ -222,7 +236,7 @@ async fn start_mcp_server_inner(
         }
     }
 
-    let snap = state.snapshot();
+    let snap = state.snapshot(app);
     sync_tray_menu(app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
@@ -254,7 +268,7 @@ async fn stop_mcp_server_inner(
             .map_err(|e| e.to_string())?;
     }
 
-    let snap = state.snapshot();
+    let snap = state.snapshot(app);
     sync_tray_menu(app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
@@ -291,7 +305,7 @@ fn update_security_mode(
         .storage
         .save_config(&updated)
         .map_err(|e| e.to_string())?;
-    let snap = state.snapshot();
+    let snap = state.snapshot(&app);
     sync_tray_menu(&app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
@@ -320,7 +334,7 @@ async fn toggle_kill_switch(
         hide_approval_window_if_empty(&app, &state);
     }
 
-    let snap = state.snapshot();
+    let snap = state.snapshot(&app);
     sync_tray_menu(&app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
@@ -341,7 +355,7 @@ fn update_allowed_paths(
         .storage
         .save_config(&updated)
         .map_err(|e| e.to_string())?;
-    let snap = state.snapshot();
+    let snap = state.snapshot(&app);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
 }
@@ -378,7 +392,7 @@ fn update_network_settings(
         .storage
         .save_config(&updated)
         .map_err(|e| e.to_string())?;
-    let snap = state.snapshot();
+    let snap = state.snapshot(&app);
     sync_tray_menu(&app, &snap);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
@@ -399,9 +413,41 @@ fn update_oauth_pairing_enabled(
         .storage
         .save_config(&updated)
         .map_err(|e| e.to_string())?;
-    let snap = state.snapshot();
+    let snap = state.snapshot(&app);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
+}
+
+fn set_autostart_enabled_inner(
+    app: &AppHandle,
+    state: &DesktopState,
+    enabled: bool,
+) -> Result<AppSnapshot, String> {
+    let autolaunch = app.autolaunch();
+    let res = if enabled {
+        autolaunch.enable()
+    } else {
+        autolaunch.disable()
+    };
+    if let Err(err) = res {
+        let snap = state.snapshot(app);
+        sync_tray_menu(app, &snap);
+        return Err(format!("Failed to update launch at login setting: {err}"));
+    }
+
+    let snap = state.snapshot(app);
+    sync_tray_menu(app, &snap);
+    let _ = app.emit("workport://state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn set_autostart_enabled(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    enabled: bool,
+) -> Result<AppSnapshot, String> {
+    set_autostart_enabled_inner(&app, &state, enabled)
 }
 
 #[tauri::command]
@@ -420,7 +466,7 @@ fn save_rules_config(
         .save_rules(&rules)
         .map_err(|e| e.to_string())?;
     *state.rules.write().map_err(|e| e.to_string())? = rules;
-    let snap = state.snapshot();
+    let snap = state.snapshot(&app);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
 }
@@ -476,7 +522,7 @@ fn reject_oauth_request(
 ) -> Result<AppSnapshot, String> {
     state.auth.reject_oauth_by_desktop(&approval_id)?;
     hide_approval_window_if_empty(&app, &state);
-    let snap = state.snapshot();
+    let snap = state.snapshot(&app);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
 }
@@ -495,7 +541,7 @@ fn resolve_tool_approval(
 ) -> Result<AppSnapshot, String> {
     state.approval_queue.resolve_approval(&approval_id, decision)?;
     hide_approval_window_if_empty(&app, &state);
-    let snap = state.snapshot();
+    let snap = state.snapshot(&app);
     let _ = app.emit("workport://state-changed", &snap);
     Ok(snap)
 }
@@ -533,7 +579,7 @@ async fn stop_bg_process(
     process_id: String,
 ) -> Result<BackgroundProcessInfo, String> {
     let info = state.process_manager.stop_process(&process_id).await?;
-    let _ = app.emit("workport://state-changed", &state.snapshot());
+    let _ = app.emit("workport://state-changed", &state.snapshot(&app));
     Ok(info)
 }
 
@@ -543,7 +589,7 @@ async fn stop_all_bg_processes(
     state: State<'_, DesktopState>,
 ) -> Result<usize, String> {
     let count = state.process_manager.stop_all_processes().await;
-    let _ = app.emit("workport://state-changed", &state.snapshot());
+    let _ = app.emit("workport://state-changed", &state.snapshot(&app));
     Ok(count)
 }
 
@@ -635,6 +681,7 @@ struct TrayMenuHandles {
     copy_endpoint_item: MenuItem<Wry>,
     mode_rule_item: CheckMenuItem<Wry>,
     mode_auto_item: CheckMenuItem<Wry>,
+    autostart_item: CheckMenuItem<Wry>,
 }
 
 fn format_tray_status(snap: &AppSnapshot) -> String {
@@ -761,6 +808,7 @@ fn sync_tray_menu(app: &AppHandle, snap: &AppSnapshot) {
         let is_rule = matches!(snap.config.security_mode, SecurityMode::RuleBased);
         let _ = handles.mode_rule_item.set_checked(is_rule);
         let _ = handles.mode_auto_item.set_checked(!is_rule);
+        let _ = handles.autostart_item.set_checked(snap.autostart_enabled);
     }
 
     if let Some(tray) = app.tray_by_id("workport-tray") {
@@ -781,9 +829,10 @@ fn sync_tray_menu(app: &AppHandle, snap: &AppSnapshot) {
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let initial_snap = app
         .try_state::<DesktopState>()
-        .map(|s| s.snapshot());
+        .map(|s| s.snapshot(app));
 
-    let (status_text, locked, running, has_public, is_rule) = match &initial_snap {
+    let (status_text, locked, running, has_public, is_rule, autostart_enabled) = match &initial_snap
+    {
         Some(snap) => {
             let locked = snap.config.kill_switch_active;
             let running = snap.mcp_running && !locked;
@@ -794,9 +843,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 .map(str::trim)
                 .is_some_and(|s| !s.is_empty());
             let is_rule = matches!(snap.config.security_mode, SecurityMode::RuleBased);
-            (format_tray_status(snap), locked, running, has_public, is_rule)
+            (
+                format_tray_status(snap),
+                locked,
+                running,
+                has_public,
+                is_rule,
+                snap.autostart_enabled,
+            )
         }
-        None => ("○  Stopped".to_string(), false, false, false, true),
+        None => ("○  Stopped".to_string(), false, false, false, true, false),
     };
 
     let status_item = MenuItem::with_id(app, "status", status_text, false, None::<&str>)?;
@@ -845,6 +901,15 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     )?;
 
     let sep2 = PredefinedMenuItem::separator(app)?;
+    let autostart_item = CheckMenuItem::with_id(
+        app,
+        "autostart",
+        "Launch at Login",
+        true,
+        autostart_enabled,
+        None::<&str>,
+    )?;
+    let sep3 = PredefinedMenuItem::separator(app)?;
     let open_item = MenuItem::with_id(app, "open", "Open Workport", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Workport", true, Some("CmdOrCtrl+Q"))?;
 
@@ -859,6 +924,8 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             &mode_rule_item,
             &mode_auto_item,
             &sep2,
+            &autostart_item,
+            &sep3,
             &open_item,
             &quit_item,
         ],
@@ -870,6 +937,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         copy_endpoint_item,
         mode_rule_item,
         mode_auto_item,
+        autostart_item,
     });
 
     let mut builder = TrayIconBuilder::with_id("workport-tray")
@@ -910,6 +978,14 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "mode_auto" => {
                 if let Some(state) = app.try_state::<DesktopState>() {
                     let _ = update_security_mode(app.clone(), state, SecurityMode::AutoApprove);
+                }
+            }
+            "autostart" => {
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    let next = !is_autostart_enabled(app);
+                    if let Err(err) = set_autostart_enabled_inner(app, &state, next) {
+                        warn!("Failed to toggle launch at login from tray: {err}");
+                    }
                 }
             }
             "quit" => {
@@ -957,10 +1033,24 @@ pub fn run() {
     let state = DesktopState::initialize().expect("Failed to initialize Workport state");
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec![AUTOSTART_ARG]),
+        ))
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(|app| {
             setup_tray(app.handle())?;
+
+            if is_silent_autostart_launch() {
+                info!("Workport started silently at login; keeping main window hidden.");
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
+            } else {
+                show_main_window(app.handle());
+            }
 
             let app_handle = app.handle().clone();
             if let Some(st) = app.try_state::<DesktopState>() {
@@ -969,7 +1059,7 @@ pub fn run() {
                     show_approval_window(&h1);
                     let _ = h1.emit("workport://oauth-pending", &pending);
                     if let Some(state_ref) = h1.try_state::<DesktopState>() {
-                        let _ = h1.emit("workport://state-changed", &state_ref.snapshot());
+                        let _ = h1.emit("workport://state-changed", &state_ref.snapshot(&h1));
                     }
                 }));
 
@@ -978,7 +1068,8 @@ pub fn run() {
                     let _ = h_resolved.emit("workport://oauth-resolved", &approval_id);
                     if let Some(state_ref) = h_resolved.try_state::<DesktopState>() {
                         hide_approval_window_if_empty(&h_resolved, &state_ref);
-                        let _ = h_resolved.emit("workport://state-changed", &state_ref.snapshot());
+                        let _ = h_resolved
+                            .emit("workport://state-changed", &state_ref.snapshot(&h_resolved));
                     }
                 }));
 
@@ -988,7 +1079,7 @@ pub fn run() {
                         show_approval_window(&h2);
                         let _ = h2.emit("workport://tool-approval-pending", &pending);
                         if let Some(state_ref) = h2.try_state::<DesktopState>() {
-                            let _ = h2.emit("workport://state-changed", &state_ref.snapshot());
+                            let _ = h2.emit("workport://state-changed", &state_ref.snapshot(&h2));
                         }
                     }));
 
@@ -1034,6 +1125,7 @@ pub fn run() {
             update_allowed_paths,
             update_network_settings,
             update_oauth_pairing_enabled,
+            set_autostart_enabled,
             get_rules_config,
             save_rules_config,
             create_bearer_token,
