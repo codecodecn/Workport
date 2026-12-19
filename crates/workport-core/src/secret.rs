@@ -12,7 +12,9 @@ use crate::error::{Result, WorkportError};
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[cfg(feature = "keyring")]
 const KEYRING_SERVICE: &str = "dev.workport.desktop";
+#[cfg(feature = "keyring")]
 const KEYRING_ACCOUNT: &str = "master-hmac-key";
 
 /// Provides a 32-byte HMAC master key for config integrity checks and SQLite token digests.
@@ -24,12 +26,14 @@ pub trait SecretProvider: Send + Sync {
 ///
 /// Caches the loaded key in memory for the lifetime of the provider so that
 /// subsequent config/rule reads and writes do not repeatedly hit the OS keyring.
+#[cfg(feature = "keyring")]
 pub struct KeyringSecretProvider {
     service: String,
     account: String,
     cached_key: Mutex<Option<[u8; 32]>>,
 }
 
+#[cfg(feature = "keyring")]
 impl Default for KeyringSecretProvider {
     fn default() -> Self {
         Self {
@@ -40,6 +44,7 @@ impl Default for KeyringSecretProvider {
     }
 }
 
+#[cfg(feature = "keyring")]
 impl KeyringSecretProvider {
     pub fn new(service: impl Into<String>, account: impl Into<String>) -> Self {
         Self {
@@ -74,6 +79,7 @@ impl KeyringSecretProvider {
     }
 }
 
+#[cfg(feature = "keyring")]
 impl SecretProvider for KeyringSecretProvider {
     fn get_or_create_hmac_key(&self) -> Result<[u8; 32]> {
         let mut cache = self

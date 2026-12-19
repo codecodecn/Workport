@@ -74,6 +74,7 @@ pnpm tauri dev
 ### Testing
 ```bash
 cargo test -p workport-core
+cargo test -p workport-cli
 cargo check --workspace
 pnpm build
 ```
@@ -108,7 +109,56 @@ make ubuntu
 make deb
 ```
 
-> Tagging a release (`vX.Y.Z`) automatically builds macOS (`.dmg`), Windows (`.exe`, `.msi`), and Ubuntu (`.deb`, `.AppImage`) installers via GitHub Actions and publishes them with `SHA256SUMS.txt`.
+#### Universal Linux CLI (`.tar.gz`, static `musl` binary)
+Runs on any Linux distribution (Ubuntu, Debian, CentOS, Rocky, Fedora, Arch, Alpine, Docker, SSH servers) with **zero desktop or system library dependencies** (`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`):
+```bash
+# Run CLI directly from source (defaults to `workport serve`; override via ARGS="...")
+make cli-dev
+# make cli-dev ARGS="config show"
+# make cli-dev ARGS="serve --port 19000 --allow /path/to/project"
+
+# Build release CLI binary for the current host
+make cli
+
+# Build static universal Linux CLI tarball (requires musl-tools on Linux)
+make linux-cli
+
+# Optional target override:
+# make linux-cli TARGET=aarch64-unknown-linux-musl
+```
+
+> Tagging a release (`vX.Y.Z`) automatically builds macOS (`.dmg`), Windows (`.exe`, `.msi`), Ubuntu Desktop (`.deb`, `.AppImage`), and universal Linux CLI (`.tar.gz` for `x86_64` and `aarch64`) packages via GitHub Actions and publishes them with `SHA256SUMS.txt`.
+
+---
+
+## Linux Universal CLI Usage
+
+```bash
+# 1. Initialize workspace whitelist and server config (~/.workport/)
+workport init --allow /path/to/your/project --public-base-url https://dev.example.com
+
+# 2. (Optional) Create a scoped Bearer token
+workport token create --name my-agent --scope tools:read,tools:write
+
+# 3. Start the MCP server interactively (prompts in terminal for tool approvals & shows 6-digit OAuth pairing codes)
+workport serve
+
+# 4. Run headlessly (e.g. systemd / Docker)
+workport serve --non-interactive --mode auto-approve
+
+# 5. Generate a systemd service unit file
+workport systemd > ~/.config/systemd/user/workport.service
+systemctl --user enable --now workport
+```
+
+Common management commands:
+- `workport config show` / `workport config set --host 127.0.0.1 --port 18765 --mode rule-based`
+- `workport config path add <dir>` / `remove <dir>` / `list`
+- `workport token list` / `revoke <id>`
+- `workport oauth list` / `revoke <client_id>` / `pairing <on|off>`
+- `workport rules show` / `export <file>` / `import <file>` / `reset`
+- `workport memory list` / `read <name>` / `write <name> --title ...` / `delete <name>`
+- `workport audit --limit 50`
 
 ---
 

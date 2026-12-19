@@ -392,12 +392,103 @@ jobs:
             target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
           if-no-files-found: error
 
+  build-linux-cli:
+    name: Build Linux CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Release tag '$TAG' must match vX.Y.Z (e.g. v0.1.0)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG version=$VERSION"
+
+      - name: Install musl build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools build-essential
+
+      - name: Sync version from tag
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 -c '
+          import os, re
+          version = os.environ["RELEASE_VERSION"]
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              cargo = f.read()
+          updated = re.sub(
+              r"(\[workspace\.package\][\s\S]*?\nversion\s*=\s*\")[^\"]+(\")",
+              rf"\g<1>{version}\g<2>",
+              cargo,
+              count=1,
+          )
+          if updated == cargo and f"version = \"{version}\"" not in cargo:
+              raise RuntimeError("Failed to update [workspace.package] version in Cargo.toml")
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(updated)
+          '
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+          key: cli-${{ matrix.target }}
+
+      - name: Run workport-cli tests
+        run: cargo test -p workport-cli
+
+      - name: Build and package static Linux CLI
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ./scripts/package-linux-cli.sh
+
+      - name: Upload Linux CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: workport-asset-linux-cli-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/bundle/cli/*.tar.gz
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     needs:
       - build-macos
       - build-windows
       - build-ubuntu
+      - build-linux-cli
     runs-on: ubuntu-latest
 
     steps:
@@ -429,7 +520,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          find raw-assets -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' -o -name '*.deb' -o -name '*.AppImage' \) -exec mv -t release-assets {} +
+          find raw-assets -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.tar.gz' \) -exec mv -t release-assets {} +
           cd release-assets
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs -d '\n' sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt

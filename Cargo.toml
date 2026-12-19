@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/workport-core",
+    "crates/workport-cli",
     "src-tauri",
 ]
 
@@ -54,3 +55,4 @@ trash = "5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
 libc = "0.2"
 regex = "1"
+clap = { version = "4", features = ["derive", "env"] }

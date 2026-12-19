@@ -22,9 +22,11 @@ pub use db::{AuditLogEntry, BearerTokenRecord, Database, OAuthClientRecord, OAut
 pub use error::{Result, WorkportError};
 pub use memory::{MemoryDocument, MemoryMeta};
 pub use process::{BackgroundProcessInfo, CommandOutput, ProcessLogLine, ProcessLogsResult, ProcessManager};
+#[cfg(feature = "keyring")]
+pub use secret::KeyringSecretProvider;
 pub use secret::{
-    FileSecretProvider, InMemorySecretProvider, KeyringSecretProvider, SecretProvider,
-    hmac_sha256_hex, verify_hmac_sha256_hex,
+    FileSecretProvider, InMemorySecretProvider, SecretProvider, hmac_sha256_hex,
+    verify_hmac_sha256_hex,
 };
 pub use security::{
     ApprovalDecision, PathGuard, PendingToolApproval, PolicyContext, PolicyDecision,

@@ -9,6 +9,10 @@ repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
 
+[features]
+default = ["keyring"]
+keyring = ["dep:keyring"]
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
@@ -24,7 +28,7 @@ hex.workspace = true
 rand.workspace = true
 rusqlite.workspace = true
 dirs.workspace = true
-keyring.workspace = true
+keyring = { workspace = true, optional = true }
 tempfile.workspace = true
 subtle.workspace = true
 axum.workspace = true
