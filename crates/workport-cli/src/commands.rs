@@ -1,79 +1,325 @@
 use std::fs;
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use workport_core::{RulesConfig, memory};
+use workport_core::{AppConfig, RulesConfig, SecurityMode, memory};
 
 use crate::cli::{
-    AuditArgs, ConfigCommands, ConfigSetArgs, InitArgs, MemoryCommands, OauthCommands,
-    PathCommands, RulesCommands, SystemdArgs, TokenCommands,
+    AuditArgs, ConfigCommands, ConfigSetArgs, MemoryCommands, OauthCommands, PathCommands,
+    RulesCommands, SystemdArgs, TokenCommands,
 };
 use crate::state::{
     CliContext, clean_public_base_url, format_security_mode, mcp_endpoint_url,
     normalize_allowed_path, parse_scopes, validate_listen_host, validate_listen_port,
 };
 
-pub fn handle_init(data_dir: Option<&Path>, args: InitArgs) -> Result<()> {
-    let ctx = CliContext::open(data_dir)?;
-    let mut cfg = ctx.config_snapshot();
-    let mut changed = false;
+fn prompt_line<R: BufRead, W: Write>(reader: &mut R, out: &mut W, prompt: &str) -> Result<String> {
+    write!(out, "{prompt}")?;
+    out.flush()?;
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        bail!("Input aborted (EOF)");
+    }
+    Ok(line.trim().to_string())
+}
 
-    if let Some(ref host) = args.host {
-        cfg.listen_host = validate_listen_host(host)?;
-        changed = true;
-    }
-    if let Some(port) = args.port {
-        cfg.listen_port = validate_listen_port(port)?;
-        changed = true;
-    }
-    if let Some(ref public_url) = args.public_base_url {
-        cfg.public_base_url = Some(clean_public_base_url(public_url)?);
-        changed = true;
-    }
-    if let Some(trust) = args.trust_forwarded_host {
-        cfg.trust_forwarded_host = trust;
-        changed = true;
-    }
-    if let Some(mode) = args.mode {
-        cfg.security_mode = mode.into();
-        changed = true;
-    }
-    for raw in &args.allow_paths {
-        let normalized = normalize_allowed_path(raw)?;
-        if !cfg.allowed_paths.iter().any(|p| p == &normalized) {
-            cfg.allowed_paths.push(normalized);
-            changed = true;
+fn prompt_yes_no<R: BufRead, W: Write>(
+    reader: &mut R,
+    out: &mut W,
+    label: &str,
+    default: bool,
+) -> Result<bool> {
+    let hint = if default { "Y/n" } else { "y/N" };
+    loop {
+        let raw = prompt_line(reader, out, &format!("{label} [{hint}]: "))?;
+        if raw.is_empty() {
+            return Ok(default);
+        }
+        match raw.to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => writeln!(out, "  Please enter y or n.")?,
         }
     }
-    if let Some(ref cwd) = args.default_cwd {
-        cfg.default_working_dir = Some(normalize_allowed_path(cwd)?);
-        changed = true;
-    } else if cfg.default_working_dir.is_none() && !cfg.allowed_paths.is_empty() {
-        cfg.default_working_dir = cfg.allowed_paths.first().cloned();
-        changed = true;
-    }
+}
 
-    if changed {
-        ctx.save_config(&cfg)?;
-    }
+/// Interactive configuration wizard (`workport config`).
+pub fn handle_config_wizard(config_path: Option<&Path>) -> Result<()> {
+    let (paths, storage) = CliContext::open_storage_only(config_path)?;
+    let existed = paths.config_file.exists();
 
-    println!("Workport initialized.");
-    println!("  Data Directory : {}", ctx.paths.root.display());
-    println!("  Listen Address : {}:{}", cfg.listen_host, cfg.listen_port);
-    println!("  MCP Endpoint   : {}", mcp_endpoint_url(&cfg));
-    println!("  Security Mode  : {}", format_security_mode(cfg.security_mode));
-    if cfg.allowed_paths.is_empty() {
-        println!("  Allowed Paths  : (none)");
+    let mut cfg = if existed {
+        match storage.load_or_init_config() {
+            Ok(existing) => existing,
+            Err(err) => {
+                eprintln!(
+                    "Warning: existing config at {} could not be loaded ({err}); starting from defaults.",
+                    paths.config_file.display()
+                );
+                AppConfig::default()
+            }
+        }
     } else {
-        println!("  Allowed Paths  : {}", cfg.allowed_paths.join(", "));
+        AppConfig::default()
+    };
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    writeln!(out, "============================================================")?;
+    writeln!(out, "  Workport Interactive Configuration Wizard")?;
+    writeln!(out, "============================================================")?;
+    writeln!(
+        out,
+        "  Config file: {} ({})",
+        paths.config_file.display(),
+        if existed { "updating existing" } else { "creating new" }
+    )?;
+    writeln!(out, "  Press Enter to keep the default value shown in [brackets].")?;
+    writeln!(out)?;
+
+    // 1. Allowed workspace paths
+    loop {
+        let current_display = if cfg.allowed_paths.is_empty() {
+            "none".to_string()
+        } else {
+            cfg.allowed_paths.join(", ")
+        };
+        let raw = prompt_line(
+            &mut reader,
+            &mut out,
+            &format!(
+                "1. Allowed workspace paths (comma-separated, '-' to clear) [{current_display}]: "
+            ),
+        )?;
+        if raw.is_empty() {
+            break;
+        }
+        if raw == "-" {
+            cfg.allowed_paths.clear();
+            break;
+        }
+        let mut parsed = Vec::new();
+        let mut valid = true;
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match normalize_allowed_path(trimmed) {
+                Ok(p) => {
+                    if !parsed.iter().any(|x| x == &p) {
+                        parsed.push(p);
+                    }
+                }
+                Err(e) => {
+                    writeln!(out, "  Invalid path '{trimmed}': {e}")?;
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid {
+            cfg.allowed_paths = parsed;
+            break;
+        }
     }
-    println!();
-    println!("Next steps:");
-    if cfg.allowed_paths.is_empty() {
-        println!("  1. Add a workspace: workport config path add /path/to/your/project");
+
+    // 2. Default working directory
+    if !cfg.allowed_paths.is_empty() {
+        let default_cwd = cfg
+            .default_working_dir
+            .clone()
+            .filter(|d| cfg.allowed_paths.iter().any(|p| p == d))
+            .unwrap_or_else(|| cfg.allowed_paths[0].clone());
+        loop {
+            let raw = prompt_line(
+                &mut reader,
+                &mut out,
+                &format!("2. Default working directory [{default_cwd}]: "),
+            )?;
+            if raw.is_empty() {
+                cfg.default_working_dir = Some(default_cwd);
+                break;
+            }
+            match normalize_allowed_path(&raw) {
+                Ok(p) => {
+                    cfg.default_working_dir = Some(p);
+                    break;
+                }
+                Err(e) => writeln!(out, "  Invalid path: {e}")?,
+            }
+        }
+    } else {
+        cfg.default_working_dir = None;
     }
-    println!("  2. Create a token (optional): workport token create --name my-agent --scope tools:read");
-    println!("  3. Start the server: workport serve");
+
+    // 3. Listen host
+    loop {
+        let raw = prompt_line(
+            &mut reader,
+            &mut out,
+            &format!(
+                "3. Listen host IP (e.g. 127.0.0.1, 0.0.0.0, Tailscale IP) [{}]: ",
+                cfg.listen_host
+            ),
+        )?;
+        if raw.is_empty() {
+            break;
+        }
+        match validate_listen_host(&raw) {
+            Ok(host) => {
+                cfg.listen_host = host;
+                break;
+            }
+            Err(e) => writeln!(out, "  {e}")?,
+        }
+    }
+
+    // 4. Listen port
+    loop {
+        let raw = prompt_line(
+            &mut reader,
+            &mut out,
+            &format!("4. Listen port (>= 1024) [{}]: ", cfg.listen_port),
+        )?;
+        if raw.is_empty() {
+            break;
+        }
+        match raw.parse::<u16>().ok().and_then(|p| validate_listen_port(p).ok()) {
+            Some(port) => {
+                cfg.listen_port = port;
+                break;
+            }
+            None => writeln!(out, "  Invalid port: must be an integer between 1024 and 65535.")?,
+        }
+    }
+
+    // 5. Public Base URL
+    loop {
+        let current = cfg.public_base_url.as_deref().unwrap_or("none");
+        let raw = prompt_line(
+            &mut reader,
+            &mut out,
+            &format!(
+                "5. Public Base URL (optional, e.g. https://dev.example.com, '-' to clear) [{current}]: "
+            ),
+        )?;
+        if raw.is_empty() {
+            break;
+        }
+        if raw == "-" || raw.eq_ignore_ascii_case("none") {
+            cfg.public_base_url = None;
+            cfg.trust_forwarded_host = false;
+            break;
+        }
+        match clean_public_base_url(&raw) {
+            Ok(url) => {
+                cfg.public_base_url = Some(url);
+                break;
+            }
+            Err(e) => writeln!(out, "  {e}")?,
+        }
+    }
+
+    // 6. Trust X-Forwarded-Host (only relevant when behind a reverse proxy / public URL)
+    if cfg.public_base_url.is_some() {
+        cfg.trust_forwarded_host = prompt_yes_no(
+            &mut reader,
+            &mut out,
+            "6. Trust X-Forwarded-Host header from reverse proxy?",
+            cfg.trust_forwarded_host,
+        )?;
+    }
+
+    // 7. Security mode
+    loop {
+        let default_choice = match cfg.security_mode {
+            SecurityMode::RuleBased => "1",
+            SecurityMode::AutoApprove => "2",
+        };
+        let raw = prompt_line(
+            &mut reader,
+            &mut out,
+            &format!(
+                "7. Security mode (1 = rule-based [ask before writes/exec], 2 = auto-approve) [{default_choice}]: "
+            ),
+        )?;
+        let choice = if raw.is_empty() { default_choice } else { raw.as_str() };
+        match choice.to_ascii_lowercase().as_str() {
+            "1" | "rule" | "rule-based" | "rule_based" => {
+                cfg.security_mode = SecurityMode::RuleBased;
+                break;
+            }
+            "2" | "auto" | "auto-approve" | "auto_approve" => {
+                cfg.security_mode = SecurityMode::AutoApprove;
+                break;
+            }
+            _ => writeln!(out, "  Please enter 1 (rule-based) or 2 (auto-approve).")?,
+        }
+    }
+
+    // 8. OAuth pairing enabled
+    cfg.oauth_pairing_enabled = prompt_yes_no(
+        &mut reader,
+        &mut out,
+        "8. Allow new OAuth 2.1 client pairing requests?",
+        cfg.oauth_pairing_enabled,
+    )?;
+
+    // Summary & confirmation
+    writeln!(out)?;
+    writeln!(out, "Configuration summary:")?;
+    writeln!(out, "  Config File      : {}", paths.config_file.display())?;
+    writeln!(out, "  Listen Address   : {}:{}", cfg.listen_host, cfg.listen_port)?;
+    writeln!(
+        out,
+        "  Public Base URL  : {}",
+        cfg.public_base_url.as_deref().unwrap_or("(unset)")
+    )?;
+    writeln!(out, "  Trust X-Fwd-Host : {}", cfg.trust_forwarded_host)?;
+    writeln!(out, "  MCP Endpoint     : {}", mcp_endpoint_url(&cfg))?;
+    writeln!(out, "  Security Mode    : {}", format_security_mode(cfg.security_mode))?;
+    writeln!(out, "  OAuth Pairing    : {}", cfg.oauth_pairing_enabled)?;
+    writeln!(
+        out,
+        "  Allowed Paths    : {}",
+        if cfg.allowed_paths.is_empty() {
+            "(none)".to_string()
+        } else {
+            cfg.allowed_paths.join(", ")
+        }
+    )?;
+    writeln!(out)?;
+
+    let confirmed = prompt_yes_no(&mut reader, &mut out, "Save configuration?", true)?;
+    if !confirmed {
+        writeln!(out, "Cancelled. No changes were written.")?;
+        return Ok(());
+    }
+
+    storage
+        .save_config(&cfg)
+        .context("Failed to sign and save config file")?;
+    if !paths.rules_file.exists() {
+        storage
+            .save_rules(&RulesConfig::default())
+            .context("Failed to initialize default rules.json")?;
+    }
+
+    writeln!(out, "Saved signed configuration to {}.", paths.config_file.display())?;
+    writeln!(out)?;
+    if let Some(custom) = config_path {
+        writeln!(out, "Start the server with:")?;
+        writeln!(out, "  workport serve -c {}", custom.display())?;
+    } else {
+        writeln!(out, "Start the server with:")?;
+        writeln!(out, "  workport serve")?;
+    }
     Ok(())
 }
 
@@ -84,12 +330,14 @@ pub fn handle_config(data_dir: Option<&Path>, command: ConfigCommands) -> Result
             let cfg = ctx.config_snapshot();
             if json {
                 let output = serde_json::json!({
+                    "config_file": ctx.paths.config_file.display().to_string(),
                     "data_dir": ctx.paths.root.display().to_string(),
                     "mcp_endpoint": mcp_endpoint_url(&cfg),
                     "config": cfg,
                 });
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
+                println!("Config File        : {}", ctx.paths.config_file.display());
                 println!("Data Directory     : {}", ctx.paths.root.display());
                 println!("Listen Address     : {}:{}", cfg.listen_host, cfg.listen_port);
                 println!(
@@ -561,11 +809,10 @@ pub fn handle_audit(data_dir: Option<&Path>, args: AuditArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_systemd(data_dir: Option<&Path>, args: SystemdArgs) -> Result<()> {
-    let mode_flag = format_security_mode(args.mode.into());
-    let mut exec = format!("{} serve --non-interactive --mode {}", args.binary, mode_flag);
-    if let Some(dir) = data_dir {
-        exec.push_str(&format!(" --data-dir {}", dir.display()));
+pub fn handle_systemd(config_path: Option<&Path>, args: SystemdArgs) -> Result<()> {
+    let mut exec = format!("{} serve --non-interactive", args.binary);
+    if let Some(cfg_path) = config_path {
+        exec.push_str(&format!(" -c {}", cfg_path.display()));
     }
 
     if args.system {

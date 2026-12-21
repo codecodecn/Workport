@@ -14,9 +14,9 @@ use crate::{commands, serve};
     long_about = "Workport exposes your local development environment safely to remote AI Agents over MCP Streamable HTTP (OAuth 2.1 + Bearer Tokens) with defense-in-depth path guards and approval policies."
 )]
 pub struct Cli {
-    /// Custom data directory (defaults to ~/.workport)
-    #[arg(long, env = "WORKPORT_DATA_DIR", global = true)]
-    pub data_dir: Option<PathBuf>,
+    /// Path to config file (defaults to ~/.workport/config.json)
+    #[arg(short = 'c', long = "config", env = "WORKPORT_CONFIG", global = true)]
+    pub config: Option<PathBuf>,
 
     /// Log level filter (e.g. error, warn, info, debug, trace)
     #[arg(long, env = "WORKPORT_LOG_LEVEL", default_value = "info", global = true)]
@@ -57,15 +57,13 @@ impl From<OnOff> for bool {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Initialize Workport data directory and configuration
-    Init(InitArgs),
-    /// Start the MCP Streamable HTTP server
+    /// Start the MCP Streamable HTTP server using the config file
     #[command(visible_alias = "start")]
     Serve(ServeArgs),
-    /// View or modify Workport configuration
+    /// Interactively generate/edit the config file (or run config subcommands)
     Config {
         #[command(subcommand)]
-        command: ConfigCommands,
+        command: Option<ConfigCommands>,
     },
     /// Manage scoped Bearer tokens
     Token {
@@ -94,69 +92,10 @@ pub enum Commands {
 }
 
 #[derive(Debug, Args)]
-pub struct InitArgs {
-    /// Directories to add to the allowed paths whitelist (repeatable)
-    #[arg(long = "allow", value_name = "PATH")]
-    pub allow_paths: Vec<String>,
-
-    /// Default working directory for relative paths
-    #[arg(long)]
-    pub default_cwd: Option<String>,
-
-    /// Local IP address to bind (default: 127.0.0.1)
-    #[arg(long)]
-    pub host: Option<String>,
-
-    /// Local TCP port to bind (>= 1024, default: 18765)
-    #[arg(long)]
-    pub port: Option<u16>,
-
-    /// External HTTPS base URL (e.g. https://dev.example.com)
-    #[arg(long)]
-    pub public_base_url: Option<String>,
-
-    /// Trust X-Forwarded-Host header from reverse proxy
-    #[arg(long)]
-    pub trust_forwarded_host: Option<bool>,
-
-    /// Security mode
-    #[arg(long, value_enum)]
-    pub mode: Option<CliSecurityMode>,
-}
-
-#[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// Override listen host for this run (does not modify config.json)
-    #[arg(long, env = "WORKPORT_HOST")]
-    pub host: Option<String>,
-
-    /// Override listen port for this run (does not modify config.json)
-    #[arg(long, env = "WORKPORT_PORT")]
-    pub port: Option<u16>,
-
-    /// Override Public Base URL for this run (does not modify config.json)
-    #[arg(long, env = "WORKPORT_PUBLIC_BASE_URL")]
-    pub public_base_url: Option<String>,
-
-    /// Override trust_forwarded_host for this run
-    #[arg(long)]
-    pub trust_forwarded_host: Option<bool>,
-
-    /// Additional allowed paths for this run (repeatable, does not modify config.json)
-    #[arg(long = "allow", value_name = "PATH")]
-    pub allow_paths: Vec<String>,
-
-    /// Override security mode for this run
-    #[arg(long, value_enum, env = "WORKPORT_MODE")]
-    pub mode: Option<CliSecurityMode>,
-
     /// Run without interactive terminal approval prompts (recommended for systemd / Docker)
     #[arg(long)]
     pub non_interactive: bool,
-
-    /// Pause accepting new OAuth pairing requests for this run
-    #[arg(long)]
-    pub no_oauth_pairing: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -167,7 +106,7 @@ pub enum ConfigCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Update persisted configuration fields
+    /// Update persisted configuration fields non-interactively
     Set(ConfigSetArgs),
     /// Manage allowed workspace paths
     Path {
@@ -401,23 +340,21 @@ pub struct SystemdArgs {
     /// User to run the system unit as (only used with --system)
     #[arg(long)]
     pub user: Option<String>,
-
-    /// Security mode passed to `workport serve`
-    #[arg(long, value_enum, default_value_t = CliSecurityMode::RuleBased)]
-    pub mode: CliSecurityMode,
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
-    let data_dir = cli.data_dir.as_deref();
+    let config_path = cli.config.as_deref();
     match cli.command {
-        Commands::Init(args) => commands::handle_init(data_dir, args),
-        Commands::Serve(args) => serve::handle_serve(data_dir, args).await,
-        Commands::Config { command } => commands::handle_config(data_dir, command),
-        Commands::Token { command } => commands::handle_token(data_dir, command),
-        Commands::Oauth { command } => commands::handle_oauth(data_dir, command),
-        Commands::Rules { command } => commands::handle_rules(data_dir, command),
-        Commands::Memory { command } => commands::handle_memory(data_dir, command),
-        Commands::Audit(args) => commands::handle_audit(data_dir, args),
-        Commands::Systemd(args) => commands::handle_systemd(data_dir, args),
+        Commands::Serve(args) => serve::handle_serve(config_path, args).await,
+        Commands::Config { command } => match command {
+            None => commands::handle_config_wizard(config_path),
+            Some(cmd) => commands::handle_config(config_path, cmd),
+        },
+        Commands::Token { command } => commands::handle_token(config_path, command),
+        Commands::Oauth { command } => commands::handle_oauth(config_path, command),
+        Commands::Rules { command } => commands::handle_rules(config_path, command),
+        Commands::Memory { command } => commands::handle_memory(config_path, command),
+        Commands::Audit(args) => commands::handle_audit(config_path, args),
+        Commands::Systemd(args) => commands::handle_systemd(config_path, args),
     }
 }

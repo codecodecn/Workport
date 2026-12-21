@@ -114,8 +114,8 @@ Runs on any Linux distribution (Ubuntu, Debian, CentOS, Rocky, Fedora, Arch, Alp
 ```bash
 # Run CLI directly from source (defaults to `workport serve`; override via ARGS="...")
 make cli-dev
-# make cli-dev ARGS="config show"
-# make cli-dev ARGS="serve --port 19000 --allow /path/to/project"
+# make cli-dev ARGS="config"
+# make cli-dev ARGS="serve -c /path/to/config.json"
 
 # Build release CLI binary for the current host
 make cli
@@ -134,25 +134,29 @@ make linux-cli
 ## Linux Universal CLI Usage
 
 ```bash
-# 1. Initialize workspace whitelist and server config (~/.workport/)
-workport init --allow /path/to/your/project --public-base-url https://dev.example.com
+# 1. Interactively generate/edit the config file (defaults to ~/.workport/config.json)
+workport config
+# Or target a custom config file path:
+# workport config -c /etc/workport/config.json
 
-# 2. (Optional) Create a scoped Bearer token
+# 2. Start the MCP server (uses ~/.workport/config.json by default)
+workport serve
+# Or specify a custom config file:
+# workport serve -c /etc/workport/config.json
+
+# 3. (Optional) Create a scoped Bearer token
 workport token create --name my-agent --scope tools:read,tools:write
 
-# 3. Start the MCP server interactively (prompts in terminal for tool approvals & shows 6-digit OAuth pairing codes)
-workport serve
-
 # 4. Run headlessly (e.g. systemd / Docker)
-workport serve --non-interactive --mode auto-approve
+workport serve --non-interactive
 
 # 5. Generate a systemd service unit file
 workport systemd > ~/.config/systemd/user/workport.service
 systemctl --user enable --now workport
 ```
 
-Common management commands:
-- `workport config show` / `workport config set --host 127.0.0.1 --port 18765 --mode rule-based`
+Common management commands (all accept `-c /path/to/config.json`):
+- `workport config` (interactive wizard) / `workport config show` / `workport config set ...`
 - `workport config path add <dir>` / `remove <dir>` / `list`
 - `workport token list` / `revoke <id>`
 - `workport oauth list` / `revoke <client_id>` / `pairing <on|off>`

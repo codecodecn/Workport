@@ -12,10 +12,7 @@ use workport_core::{
 };
 
 use crate::cli::ServeArgs;
-use crate::state::{
-    CliContext, clean_public_base_url, format_security_mode, mcp_endpoint_url,
-    normalize_allowed_path, validate_listen_host, validate_listen_port,
-};
+use crate::state::{CliContext, format_security_mode, mcp_endpoint_url};
 
 enum ServerUiEvent {
     OAuthPending(PendingOAuthApproval),
@@ -23,38 +20,8 @@ enum ServerUiEvent {
     ToolPending(PendingToolApproval),
 }
 
-pub async fn handle_serve(data_dir: Option<&Path>, args: ServeArgs) -> Result<()> {
-    let ctx = CliContext::open(data_dir)?;
-
-    // Apply ephemeral per-run overrides in memory without mutating config.json.
-    {
-        let mut cfg = ctx.config.write().expect("config lock poisoned");
-        if let Some(ref host) = args.host {
-            cfg.listen_host = validate_listen_host(host)?;
-        }
-        if let Some(port) = args.port {
-            cfg.listen_port = validate_listen_port(port)?;
-        }
-        if let Some(ref public_url) = args.public_base_url {
-            cfg.public_base_url = Some(clean_public_base_url(public_url)?);
-        }
-        if let Some(trust) = args.trust_forwarded_host {
-            cfg.trust_forwarded_host = trust;
-        }
-        for raw_path in &args.allow_paths {
-            let normalized = normalize_allowed_path(raw_path)?;
-            if !cfg.allowed_paths.iter().any(|p| p == &normalized) {
-                cfg.allowed_paths.push(normalized);
-            }
-        }
-        if let Some(mode) = args.mode {
-            cfg.security_mode = mode.into();
-        }
-        if args.no_oauth_pairing {
-            cfg.oauth_pairing_enabled = false;
-        }
-    }
-
+pub async fn handle_serve(config_path: Option<&Path>, args: ServeArgs) -> Result<()> {
+    let ctx = CliContext::open(config_path)?;
     let interactive = !args.non_interactive && io::stdin().is_terminal();
 
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<ServerUiEvent>();
@@ -390,12 +357,12 @@ fn print_startup_banner(
     eprintln!("============================================================");
     eprintln!("  Listen Address : http://{bound_addr}");
     eprintln!("  MCP Endpoint   : {}", mcp_endpoint_url(cfg));
-    eprintln!("  Data Directory : {}", ctx.paths.root.display());
+    eprintln!("  Config File    : {}", ctx.paths.config_file.display());
     eprintln!("  Security Mode  : {}", format_security_mode(cfg.security_mode));
     eprintln!("  OAuth Pairing  : {}", if cfg.oauth_pairing_enabled { "enabled" } else { "paused" });
     eprintln!("  Interactive    : {}", if interactive { "yes (type `help` for commands)" } else { "no (headless)" });
     if cfg.allowed_paths.is_empty() {
-        eprintln!("  Allowed Paths  : (none — add with `workport config path add <dir>` or `--allow <dir>`)");
+        eprintln!("  Allowed Paths  : (none — run `workport config` to configure workspaces)");
     } else {
         eprintln!("  Allowed Paths  :");
         for p in &cfg.allowed_paths {

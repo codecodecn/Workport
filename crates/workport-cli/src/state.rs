@@ -21,17 +21,40 @@ pub struct CliContext {
 }
 
 impl CliContext {
-    /// Resolve Workport data directory from `--data-dir` / `WORKPORT_DATA_DIR` or default `~/.workport`.
-    pub fn resolve_paths(data_dir: Option<&Path>) -> Result<WorkportPaths> {
-        match data_dir {
-            Some(dir) => Ok(WorkportPaths::from_root(expand_tilde_path(dir)?)),
+    /// Resolve Workport paths from `-c/--config` (`WORKPORT_CONFIG`) or default `~/.workport/config.json`.
+    ///
+    /// If the provided path points to an existing directory, `<dir>/config.json` is used.
+    /// Otherwise, the path is used as the config file and its parent directory holds `master.key`,
+    /// `rules.json`, `workport.db`, and `memory/`.
+    pub fn resolve_paths(config_path: Option<&Path>) -> Result<WorkportPaths> {
+        match config_path {
+            Some(path) => {
+                let expanded = expand_tilde_path(path)?;
+                let abs = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    std::env::current_dir()
+                        .context("Failed to resolve current working directory")?
+                        .join(expanded)
+                };
+                if abs.is_dir() {
+                    Ok(WorkportPaths::from_root(abs))
+                } else {
+                    let parent = abs.parent().with_context(|| {
+                        format!("Invalid config file path: {}", abs.display())
+                    })?;
+                    let mut paths = WorkportPaths::from_root(parent.to_path_buf());
+                    paths.config_file = abs;
+                    Ok(paths)
+                }
+            }
             None => WorkportPaths::default_home().context("Failed to locate home directory"),
         }
     }
 
     /// Open storage, SQLite database, and load HMAC-verified config & rules.
-    pub fn open(data_dir: Option<&Path>) -> Result<Self> {
-        let paths = Self::resolve_paths(data_dir)?;
+    pub fn open(config_path: Option<&Path>) -> Result<Self> {
+        let paths = Self::resolve_paths(config_path)?;
         paths
             .ensure_dirs()
             .with_context(|| format!("Failed to initialize data directory {}", paths.root.display()))?;
@@ -57,7 +80,7 @@ impl CliContext {
 
         let config_val = storage.load_or_init_config().with_context(|| {
             format!(
-                "Failed to load config.json at {} (if tampered or key changed, verify master.key)",
+                "Failed to load config at {} (if tampered or key changed, verify master.key)",
                 paths.config_file.display()
             )
         })?;
@@ -86,9 +109,9 @@ impl CliContext {
         })
     }
 
-    /// Open storage only (used by `rules reset` when `rules.json` may fail integrity check).
-    pub fn open_storage_only(data_dir: Option<&Path>) -> Result<(WorkportPaths, WorkportStorage)> {
-        let paths = Self::resolve_paths(data_dir)?;
+    /// Open storage only (used by `rules reset` / `config` wizard when files may not exist yet).
+    pub fn open_storage_only(config_path: Option<&Path>) -> Result<(WorkportPaths, WorkportStorage)> {
+        let paths = Self::resolve_paths(config_path)?;
         paths.ensure_dirs()?;
         let file_provider = Arc::new(FileSecretProvider::new(&paths.master_key_file));
         let legacy_dev_key = paths.root.join("dev-hmac.key");
