@@ -96,7 +96,7 @@ pub struct McpRouter {
 }
 
 impl McpRouter {
-    const SESSION_TTL_HOURS: i64 = 24;
+    const SESSION_TTL_HOURS: i64 = 24 * 30;
 
     pub fn new(
         config: Arc<RwLock<AppConfig>>,

@@ -385,6 +385,27 @@ impl Database {
         Ok(affected > 0)
     }
 
+    /// Extend an active OAuth token's expiration (sliding renewal for refresh tokens).
+    pub fn extend_oauth_token_expiry(&self, id: &str, expires_at: DateTime<Utc>) -> Result<bool> {
+        let conn = self.conn.lock().expect("SQLite mutex poisoned");
+        let affected = conn.execute(
+            "UPDATE oauth_tokens SET expires_at = ?1 WHERE id = ?2 AND revoked = 0",
+            params![expires_at.to_rfc3339(), id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Prune expired or revoked OAuth tokens to prevent unbounded table growth.
+    pub fn prune_expired_oauth_tokens(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("SQLite mutex poisoned");
+        let now = Utc::now().to_rfc3339();
+        let deleted = conn.execute(
+            "DELETE FROM oauth_tokens WHERE revoked = 1 OR expires_at < ?1",
+            params![now],
+        )?;
+        Ok(deleted)
+    }
+
     // ---- Audit Logs ----
 
     pub fn append_audit_log(

@@ -165,6 +165,8 @@ pub struct AuthManager {
 
 impl AuthManager {
     const MAX_PAIRING_ATTEMPTS: u32 = 5;
+    const ACCESS_TOKEN_TTL_HOURS: i64 = 24;
+    const REFRESH_TOKEN_TTL_DAYS: i64 = 365;
 
     pub fn new(db: Arc<Database>, hmac_key: [u8; 32], config: Arc<RwLock<AppConfig>>) -> Self {
         Self {
@@ -693,7 +695,7 @@ impl AuthManager {
         Ok(url.to_string())
     }
 
-    /// OAuth 2.1 token endpoint supporting `authorization_code` (PKCE S256 + RFC 8707) and `refresh_token` rotation.
+    /// OAuth 2.1 token endpoint supporting `authorization_code` (PKCE S256 + RFC 8707) and sliding-renewal `refresh_token`.
     pub fn exchange_token(
         &self,
         grant_type: &str,
@@ -774,7 +776,7 @@ impl AuthManager {
                         (
                             400,
                             "invalid_grant".into(),
-                            "refresh_token invalid, expired, or already rotated".into(),
+                            "refresh_token invalid, expired, or revoked".into(),
                         )
                     })?;
 
@@ -791,10 +793,20 @@ impl AuthManager {
                     ));
                 }
 
-                // Mandatory rotation: immediately revoke previous refresh_token
-                let _ = self.db.revoke_oauth_token(&old_rec.id);
+                // Keep the refresh token reusable (with sliding expiry renewal) so concurrent
+                // or retried refreshes from distributed OAuth clients (e.g. Google OpenAuth)
+                // never trigger spurious `invalid_grant` disconnects.
+                let new_refresh_expiry = Utc::now() + Duration::days(Self::REFRESH_TOKEN_TTL_DAYS);
+                let _ = self
+                    .db
+                    .extend_oauth_token_expiry(&old_rec.id, new_refresh_expiry);
 
-                self.mint_token_pair(&old_rec.client_id, &old_rec.scopes, &old_rec.resource)
+                self.mint_access_token_with_existing_refresh(
+                    &old_rec.client_id,
+                    &old_rec.scopes,
+                    &old_rec.resource,
+                    raw_refresh,
+                )
             }
             _ => Err((
                 400,
@@ -825,7 +837,7 @@ impl AuthManager {
                 &access_hmac,
                 scopes,
                 resource,
-                now + Duration::hours(1),
+                now + Duration::hours(Self::ACCESS_TOKEN_TTL_HOURS),
             )
             .map_err(|e| (500, "server_error".into(), e.to_string()))?;
 
@@ -837,17 +849,53 @@ impl AuthManager {
                 &refresh_hmac,
                 scopes,
                 resource,
-                now + Duration::days(30),
+                now + Duration::days(Self::REFRESH_TOKEN_TTL_DAYS),
             )
             .map_err(|e| (500, "server_error".into(), e.to_string()))?;
 
         let _ = self.db.touch_oauth_client_last_used(client_id);
+        let _ = self.db.prune_expired_oauth_tokens();
 
         Ok(serde_json::json!({
             "access_token": access_raw,
             "token_type": "Bearer",
-            "expires_in": 3600,
+            "expires_in": Self::ACCESS_TOKEN_TTL_HOURS * 3600,
             "refresh_token": refresh_raw,
+            "scope": scopes.join(" "),
+        }))
+    }
+
+    fn mint_access_token_with_existing_refresh(
+        &self,
+        client_id: &str,
+        scopes: &[String],
+        resource: &str,
+        existing_refresh_token: &str,
+    ) -> std::result::Result<serde_json::Value, (u16, String, String)> {
+        let now = Utc::now();
+        let access_raw = format!("wp_at_{}", random_hex(32));
+        let access_hmac = hmac_sha256_hex(&self.hmac_key, access_raw.as_bytes());
+
+        self.db
+            .insert_oauth_token(
+                &Uuid::new_v4().to_string(),
+                client_id,
+                "access",
+                &access_hmac,
+                scopes,
+                resource,
+                now + Duration::hours(Self::ACCESS_TOKEN_TTL_HOURS),
+            )
+            .map_err(|e| (500, "server_error".into(), e.to_string()))?;
+
+        let _ = self.db.touch_oauth_client_last_used(client_id);
+        let _ = self.db.prune_expired_oauth_tokens();
+
+        Ok(serde_json::json!({
+            "access_token": access_raw,
+            "token_type": "Bearer",
+            "expires_in": Self::ACCESS_TOKEN_TTL_HOURS * 3600,
+            "refresh_token": existing_refresh_token,
             "scope": scopes.join(" "),
         }))
     }

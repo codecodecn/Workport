@@ -373,7 +373,8 @@ async fn full_oauth_2_1_pkce_rfc8707_and_mcp_session_flow() {
         StatusCode::BAD_REQUEST
     );
 
-    // 8. Refresh token rotation invalidates previous refresh token immediately
+    // 8. Refresh token supports idempotent reuse with sliding renewal (prevents distributed
+    //    OAuth clients such as Google OpenAuth from breaking on concurrent/retried refreshes)
     let refresh_body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
         .append_pair("refresh_token", &refresh_token)
@@ -388,23 +389,24 @@ async fn full_oauth_2_1_pkce_rfc8707_and_mcp_session_flow() {
         .unwrap();
     let refresh_resp = h.router.clone().oneshot(refresh_req).await.unwrap();
     assert_eq!(refresh_resp.status(), StatusCode::OK);
+    let refresh_json = read_json(refresh_resp).await;
+    assert_eq!(refresh_json["refresh_token"].as_str(), Some(refresh_token.as_str()));
+    assert_eq!(refresh_json["expires_in"].as_i64(), Some(86400));
 
-    let old_refresh_again = Request::builder()
+    // Concurrent / retried refresh with the same refresh_token must still succeed
+    let retry_refresh = Request::builder()
         .method(Method::POST)
         .uri("/oauth/token")
         .header(header::HOST, "dev.example.com")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from(refresh_body))
+        .body(Body::from(refresh_body.clone()))
         .unwrap();
-    assert_eq!(
-        h.router
-            .clone()
-            .oneshot(old_refresh_again)
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
+    let retry_resp = h.router.clone().oneshot(retry_refresh).await.unwrap();
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    let retry_json = read_json(retry_resp).await;
+    assert_eq!(retry_json["refresh_token"].as_str(), Some(refresh_token.as_str()));
+    let refreshed_access_token = retry_json["access_token"].as_str().unwrap().to_string();
+    assert_ne!(refreshed_access_token, access_token);
 
     // 9. Call MCP initialize -> tools/list -> tools/call(get_environment_info) with OAuth access token
     let init_req = Request::builder()
@@ -487,6 +489,47 @@ async fn full_oauth_2_1_pkce_rfc8707_and_mcp_session_flow() {
             .unwrap()
             .status(),
         StatusCode::FORBIDDEN
+    );
+
+    // 11. Revoking the OAuth client immediately invalidates both refresh_token and access_token
+    assert!(h.auth.revoke_oauth_client(&client_id).unwrap());
+    let revoked_refresh = Request::builder()
+        .method(Method::POST)
+        .uri("/oauth/token")
+        .header(header::HOST, "dev.example.com")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(refresh_body))
+        .unwrap();
+    assert_eq!(
+        h.router
+            .clone()
+            .oneshot(revoked_refresh)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let revoked_access = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::HOST, "dev.example.com")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {refreshed_access_token}"),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        h.router
+            .clone()
+            .oneshot(revoked_access)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
     );
 }
 
