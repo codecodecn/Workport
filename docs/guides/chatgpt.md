@@ -7,7 +7,7 @@ Connect **ChatGPT** to your **Workport** instance via ChatGPT's custom MCP serve
 ## Prerequisites
 
 1. **Workport Desktop** is running on the machine hosting your target development environment.
-2. **Public HTTPS reachability** is ready: expose local `127.0.0.1:18765` over HTTPS using your own infrastructure (e.g., `tailscale funnel 18765`, `frp` + Nginx/Caddy with TLS, Cloudflare Tunnel, or `ngrok http 18765`).
+2. **Public HTTPS reachability** is ready: expose local `127.0.0.1:18765` over HTTPS using your own infrastructure (e.g., [Tailscale Funnel](tailscale-funnel.md), `frp` + Nginx/Caddy with TLS, Cloudflare Tunnel, or `ngrok http 18765`).
 
 ---
 

@@ -7,7 +7,7 @@
 **Workport** decouples AI Agents from development environments—letting any remote or local agent inspect code, edit files, run commands, and manage background services in any workspace you own, under your direct approval.
 
 - **Agent ↔ Workspace Decoupling**: Your AI Agent and your development environment don't have to live on the same machine.
-- **Direct Connection Only (Zero Relay)**: Workport includes **no traffic relay or cloud forwarding service**. All traffic stays strictly between your own endpoints for data security—bring your own network setup (e.g. a public server with reverse proxy / `frp`, **Tailscale**, Cloudflare Tunnel, or `ngrok`).
+- **Direct Connection Only (Zero Relay)**: By design, Workport includes **no traffic relay or cloud forwarding service**—all traffic stays strictly between your own endpoints. Bring your own network setup (e.g. a public server with reverse proxy / `frp`, [Tailscale Funnel](docs/guides/tailscale-funnel.md), Cloudflare Tunnel, or `ngrok`).
 - **Architecture & Threat Model**: See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
